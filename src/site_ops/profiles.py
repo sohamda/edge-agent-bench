@@ -1,0 +1,69 @@
+"""Harness and provider profiles: one agent codebase, tuned per model.
+
+create_deep_agent resolves a harness profile from the model string when the graph is
+built. Variants here register a profile under the exact "provider:model" key, so the
+same variant can be tried on the SLM and on the frontier model (does the SLM tuning
+also help the frontier model, or hurt it?).
+
+Profiles are process-global. Run one variant per process (run_experiment does).
+"""
+
+from __future__ import annotations
+
+VARIANTS = ("default", "slm", "slm-lean")
+
+SLM_SUFFIX = """\
+How to work:
+- Call one tool at a time and read the result before the next call.
+- Prefer search_alarms with filters, find_equipment and get_equipment_context over listing everything.
+- For "why" questions, call get_equipment_context and check upstream_active_alarms.
+- Answer in at most 6 lines. Use exact equipment IDs from tool results. Say if an alarm is active or cleared."""
+
+# Built-in filesystem tools the SLM variants hide. read_file, ls, grep and glob stay, so
+# large tool results that the harness offloads to the virtual filesystem stay readable.
+_SLM_EXCLUDED = frozenset({"execute", "write_file", "edit_file"})
+
+
+def register_ollama_provider(
+    base_url: str, num_ctx: int, temperature: float | None = None, num_predict: int = 8192
+) -> None:
+    """Ollama defaults to a small context window and silently truncates prompts beyond it.
+    Set num_ctx explicitly for every Ollama model the agent builds. num_predict caps one
+    response: a thinking SLM can spiral into endless generation, and the cap turns that into
+    a bounded bad step instead of a run that lives until the timeout.
+    temperature is left to the model's own defaults unless given: greedy decoding (0.0) makes
+    thinking models loop (Qwen explicitly warns against it), and it did on CUDA."""
+    from deepagents import ProviderProfile, register_provider_profile
+
+    kwargs: dict = {"base_url": base_url, "num_ctx": num_ctx, "num_predict": num_predict}
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    register_provider_profile("ollama", ProviderProfile(init_kwargs=kwargs))
+
+
+def apply_variant(variant: str, model: str) -> None:
+    if variant not in VARIANTS:
+        raise ValueError(f"Unknown harness variant '{variant}'. Choose from {VARIANTS}.")
+    if variant == "default":
+        return  # keep Deep Agents' built-in profile for this model
+    from deepagents import GeneralPurposeSubagentProfile, HarnessProfile, register_harness_profile
+
+    excluded = set(_SLM_EXCLUDED)
+    if variant == "slm-lean":
+        excluded.add("write_todos")  # drop planning too: fewer tools, shorter prompt
+    register_harness_profile(
+        model,
+        HarnessProfile(
+            system_prompt_suffix=SLM_SUFFIX,
+            excluded_tools=frozenset(excluded),
+            general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+        ),
+    )
+
+
+def setup_profiles(
+    model: str, variant: str, ollama_base_url: str, num_ctx: int, num_predict: int = 8192
+) -> None:
+    if model.startswith("ollama:"):
+        register_ollama_provider(ollama_base_url, num_ctx, num_predict=num_predict)
+    apply_variant(variant, model)

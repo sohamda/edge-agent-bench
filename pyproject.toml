@@ -1,0 +1,28 @@
+[project]
+name = "edge-agent-bench"
+version = "0.1.0"
+description = "Synthetic site-operations Deep Agent and experiment bench for edge SLM experiments"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "deepagents>=0.7.35",
+    "langchain[mcp]>=1.4.0",
+    "langchain-ollama",
+    "langsmith",
+    "mcp",
+    "python-dotenv",
+]
+
+[project.optional-dependencies]
+# Frontier baselines and the optional LLM judge. Add the provider you use.
+# Minimums are the first versions that honor LANGSMITH_GATEWAY (LLM Gateway routing).
+frontier = ["langchain-anthropic>=1.5.1", "langchain-openai>=1.4.1"]
+# Building the Agent Server image (langgraph build).
+deploy = ["langgraph-cli"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/site_ops"]

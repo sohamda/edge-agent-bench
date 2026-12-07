@@ -1,0 +1,53 @@
+# Standalone Agent Server for the prototype: API + queue worker, Postgres, Redis.
+# The docs position Docker Compose for development and testing; use Kubernetes (e.g. k3s) for production.
+# Build the image first from the repo root:  uv run --extra deploy langgraph build -t site-ops-agent
+# Start:  docker compose -f deploy/docker-compose.yml --env-file .env up -d
+volumes:
+  langgraph-data:
+services:
+  langgraph-redis:
+    image: redis:7            # Agent Server needs Redis 6.2+
+    restart: unless-stopped
+    healthcheck:
+      test: redis-cli ping
+      interval: 5s
+      timeout: 1s
+      retries: 5
+  langgraph-postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - langgraph-data:/var/lib/postgresql/data
+    healthcheck:
+      test: pg_isready -U postgres
+      start_period: 10s
+      timeout: 1s
+      retries: 5
+      interval: 5s
+  langgraph-api:
+    image: ${IMAGE_NAME:-site-ops-agent}
+    restart: unless-stopped   # Docker restarts the server if it crashes or the VM reboots
+    ports:
+      - "127.0.0.1:8123:8000" # localhost only; reach it through an SSH tunnel
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      langgraph-redis:
+        condition: service_healthy
+      langgraph-postgres:
+        condition: service_healthy
+    env_file:
+      - ../.env
+    environment:
+      REDIS_URI: redis://langgraph-redis:6379
+      DATABASE_URI: postgres://postgres:postgres@langgraph-postgres:5432/postgres?sslmode=disable
+      OLLAMA_BASE_URL: http://host.docker.internal:11434   # Ollama runs on the VM host
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ok')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5

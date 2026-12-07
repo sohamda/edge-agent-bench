@@ -1,0 +1,95 @@
+"""Build the site operations Deep Agent and run one question against it."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from .site_data import SITE_NAME
+from .toolsets import TOOLSETS
+
+SYSTEM_PROMPT = f"""You are the operations assistant for the building management system of {SITE_NAME}.
+Operators ask about equipment, alarms and how equipment is connected. Answer from tool results only.
+
+Rules:
+- Use exact equipment IDs from tool results, such as AHU-B2. Never invent IDs.
+- Say whether each alarm you mention is active or cleared.
+- Cleared alarms are history, not current problems.
+- End with a short, direct answer to the question."""
+
+
+def make_tools(toolset: str) -> list:
+    from langchain_core.tools import tool
+
+    if toolset not in TOOLSETS:
+        raise ValueError(f"Unknown toolset '{toolset}'. Choose from {list(TOOLSETS)}.")
+    return [tool(fn) for fn in TOOLSETS[toolset]]
+
+
+def build_agent(model: str, toolset: str = "compact", tools: list | None = None):
+    """The default backend (StateBackend) keeps the agent's files in graph state, not on the host disk,
+    so threads and users don't see each other's files. Call profiles.setup_profiles first."""
+    from deepagents import create_deep_agent
+
+    return create_deep_agent(
+        model=model,
+        tools=tools if tools is not None else make_tools(toolset),
+        system_prompt=SYSTEM_PROMPT,
+    )
+
+
+def message_text(msg: Any) -> str:
+    text = getattr(msg, "text", None)
+    if callable(text) and not isinstance(text, str):  # legacy .text() method, not the property
+        text = text()
+    if isinstance(text, str):
+        return text
+    content = getattr(msg, "content", "")
+    if isinstance(content, str):
+        return content
+    parts = []
+    for block in content or []:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            parts.append(block.get("text", ""))
+    return "".join(parts)
+
+
+def summarize_run(messages: list) -> dict:
+    """Final answer = last AI message without tool calls. Tool calls are counted on the main thread."""
+    tool_calls = [
+        tc.get("name") for m in messages if getattr(m, "type", None) == "ai"
+        for tc in (getattr(m, "tool_calls", None) or [])
+    ]
+    answer = ""
+    for m in reversed(messages):
+        if getattr(m, "type", None) == "ai" and not getattr(m, "tool_calls", None):
+            answer = message_text(m)
+            break
+    return {"answer": answer.strip(), "tool_calls": tool_calls, "n_tool_calls": len(tool_calls)}
+
+
+async def run_question(agent, question: str, recursion_limit: int = 60, timeout_s: float | None = 600) -> dict:
+    """Never raises: SLM failure modes (recursion limit, malformed tool calls, server errors) are
+    returned as an error so an experiment scores them as failures instead of stopping.
+    timeout_s bounds the whole run: an LLM HTTP call that never returns (a dead connection after
+    the machine sleeps, a wedged server) would otherwise block the experiment forever."""
+    import asyncio
+
+    start = time.perf_counter()
+    try:
+        coro = agent.ainvoke(
+            {"messages": [{"role": "user", "content": question}]},
+            config={"recursion_limit": recursion_limit},
+        )
+        result = await (asyncio.wait_for(coro, timeout_s) if timeout_s else coro)
+        out = summarize_run(result["messages"])
+        out["error"] = None
+    except TimeoutError:
+        out = {"answer": "", "tool_calls": [], "n_tool_calls": 0,
+               "error": f"Timeout: run exceeded {timeout_s}s"}
+    except Exception as exc:  # noqa: BLE001
+        out = {"answer": "", "tool_calls": [], "n_tool_calls": 0, "error": f"{type(exc).__name__}: {exc}"[:500]}
+    out["latency_s"] = round(time.perf_counter() - start, 2)
+    return out

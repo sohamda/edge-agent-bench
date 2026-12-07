@@ -1,0 +1,26 @@
+#cloud-config
+# Base setup for the bench instance: Ollama (systemd service) and uv for Python.
+# The AMI (AWS Deep Learning Base) already ships the NVIDIA driver and Docker.
+# __SHUTDOWN_HH__/__SHUTDOWN_MM__ are replaced by create_vm.sh.
+package_update: true
+packages: [git, jq, curl, build-essential]
+write_files:
+  - path: /etc/systemd/system/ollama.service.d/override.conf
+    content: |
+      [Service]
+      # Reachable from Docker containers on this instance (Agent Server). The security group only opens SSH.
+      Environment="OLLAMA_HOST=0.0.0.0:11434"
+      # Keep the model loaded between runs; serve parallel requests for the load test.
+      Environment="OLLAMA_KEEP_ALIVE=24h"
+      Environment="OLLAMA_NUM_PARALLEL=8"
+      Environment="OLLAMA_CONTEXT_LENGTH=32768"
+  - path: /etc/cron.d/auto-stop
+    content: |
+      # Daily auto-stop (UTC) to cap cost. The instance's shutdown behavior is "stop",
+      # so a halt ends compute billing; the disk and its data stay.
+      __SHUTDOWN_MM__ __SHUTDOWN_HH__ * * * root /sbin/shutdown -h now
+runcmd:
+  - curl -fsSL https://ollama.com/install.sh | sh
+  - systemctl daemon-reload
+  - systemctl restart ollama
+  - su - ubuntu -c "curl -LsSf https://astral.sh/uv/install.sh | sh"

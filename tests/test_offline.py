@@ -1,0 +1,127 @@
+"""Offline checks that need no model, network or third-party packages.
+
+Run: python tests/test_offline.py   (also works with pytest)
+They verify that the synthetic site, both toolsets, the dataset references and the
+evaluators agree with each other, so a failing experiment means the agent, not the bench.
+"""
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from site_ops import tools_impl as impl  # noqa: E402
+from site_ops import toolsets  # noqa: E402
+from site_ops.agent import summarize_run  # noqa: E402
+from site_ops.evals.dataset import build_examples, hottest_floor_b, rooms_served_by  # noqa: E402
+from site_ops.evals.evaluators import check_answer, stability_report  # noqa: E402
+from site_ops.site_data import build_site  # noqa: E402
+
+
+def test_site_is_deterministic():
+    site = build_site()
+    assert len(site.equipment) == 168
+    assert site.alarms[0].alarm_id == "ALM-100001"
+    assert len(site.alarms) > 400
+
+
+def test_only_ch_b1_is_critical_and_active():
+    rows = impl.search_alarms(severity="critical")["alarms"]
+    assert [r["equipment_id"] for r in rows] == ["CH-B1"]
+    history = impl.search_alarms(severity="critical", state="cleared")["alarms"]
+    assert [r["equipment_id"] for r in history] == ["CH-A1"]
+
+
+def test_major_alarms_in_building_c():
+    rows = impl.search_alarms(building="Building C", severity="major")["alarms"]
+    assert [r["equipment_id"] for r in rows] == ["VAV-C-3-04"]
+
+
+def test_context_traces_room_to_chiller():
+    ctx = impl.get_equipment_context("ts-b-3-04")
+    assert [u["id"] for u in ctx["upstream_chain"]] == ["VAV-B-3-04", "AHU-B2", "CH-B1"]
+    assert "CH-B1" in {a["equipment_id"] for a in ctx["upstream_active_alarms"]}
+    assert impl.find_equipment(room="Room B-3-04", equipment_type="vav")["equipment"][0]["served_by"] == "AHU-B2"
+
+
+def test_cleared_and_offline_states():
+    pnl = impl.search_alarms(equipment_id="PNL-A-2", state="any")["alarms"]
+    assert pnl and all(r["state"] == "cleared" for r in pnl)
+    offline = [r["equipment_id"] for r in impl.search_alarms(equipment_type="sensors")["alarms"]
+               if r["code"] == "COMM_LOSS"]
+    assert offline == ["TS-C-1-02"]
+
+
+def test_summary_top_three():
+    top = [r["equipment_id"] for r in impl.alarm_summary()["most_severe"][:3]]
+    assert top == ["CH-B1", "AHU-A2", "VAV-C-3-04"]
+
+
+def test_aggregations():
+    assert hottest_floor_b() == 3
+    assert len(rooms_served_by("AHU-B2")) == 12
+
+
+def test_bad_input_returns_error_for_the_model():
+    out = json.loads(toolsets.get_equipment_context("AHU-B9"))
+    assert "error" in out and "AHU-B1" in out["error"]
+    assert "error" in json.loads(toolsets.search_alarms(equipment_type="toaster"))
+    assert json.loads(toolsets.search_alarms(floor="Floor 3", building="b"))["total_matches"] > 0
+
+
+def test_dataset_references_score_as_correct():
+    for ex in build_examples():
+        ref = ex["outputs"]
+        perfect = " ".join(ref["must_mention"] + [g[0] for g in ref["must_mention_any"]])
+        assert check_answer(perfect, ref)["correct"], ex["inputs"]["question"]
+        assert not check_answer("", ref)["correct"]
+        site = build_site()
+        for item in ref["must_mention"]:
+            assert item in site.equipment or any(e.room == item for e in site.equipment.values()), item
+
+
+def test_word_boundaries_in_alternatives():
+    ref = {"must_mention": ["CH-B1"], "must_mention_any": [["1", "one"]]}
+    assert not check_answer("CH-B1 has a critical alarm", ref)["correct"]  # the 1 in CH-B1 is not a count
+    assert check_answer("Only 1: CH-B1", ref)["correct"]
+
+
+def test_summarize_run():
+    msgs = [
+        SimpleNamespace(type="human", content="q"),
+        SimpleNamespace(type="ai", content="", tool_calls=[{"name": "search_alarms"}]),
+        SimpleNamespace(type="tool", content="{}"),
+        SimpleNamespace(type="ai", content=[{"type": "text", "text": "CH-B1 tripped."}], tool_calls=[]),
+    ]
+    out = summarize_run(msgs)
+    assert out == {"answer": "CH-B1 tripped.", "tool_calls": ["search_alarms"], "n_tool_calls": 1}
+
+
+def test_stability_report():
+    recs = [{"example_id": e, "question": e, "correct": c, "tool_calls": 3, "latency_s": 2.0, "error": None}
+            for e, c in [("a", 1), ("a", 1), ("b", 1), ("b", 0)]]
+    o = stability_report(recs)["overall"]
+    assert o["pass_at_1"] == 0.75 and o["pass_all_k"] == 0.5 and o["pass_any_k"] == 1.0
+
+
+def payload_sizes() -> dict:
+    raw_pages = impl.get_alarms(1)["totalPages"]
+    raw_log = sum(len(toolsets.get_alarms(p)) for p in range(1, raw_pages + 1))
+    return {
+        "raw: full alarm log (all pages)": raw_log,
+        "raw: site topology": len(toolsets.get_site_topology()),
+        "compact: search_alarms(building='B')": len(toolsets.search_alarms(building="B")),
+        "compact: get_equipment_context('TS-B-3-04')": len(toolsets.get_equipment_context("TS-B-3-04")),
+    }
+
+
+if __name__ == "__main__":
+    tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
+    for fn in tests:
+        fn()
+        print(f"ok  {fn.__name__}")
+    print(f"\n{len(tests)} checks passed.\n\nTool payload sizes (characters):")
+    for label, size in payload_sizes().items():
+        print(f"  {size:>9,}  {label}")
