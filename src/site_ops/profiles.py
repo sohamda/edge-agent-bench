@@ -10,7 +10,7 @@ Profiles are process-global. Run one variant per process (run_experiment does).
 
 from __future__ import annotations
 
-VARIANTS = ("default", "slm", "slm-lean")
+VARIANTS = ("default", "slm")
 
 SLM_SUFFIX = """\
 How to work:
@@ -19,9 +19,9 @@ How to work:
 - For "why" questions, call get_equipment_context and check upstream_active_alarms.
 - Answer in at most 6 lines. Use exact equipment IDs from tool results. Say if an alarm is active or cleared."""
 
-# Built-in filesystem tools the SLM variants hide. read_file, ls, grep and glob stay, so
+# Built-in filesystem tools the SLM variant hides. read_file, ls, grep and glob stay, so
 # large tool results that the harness offloads to the virtual filesystem stay readable.
-_SLM_EXCLUDED = frozenset({"execute", "write_file", "edit_file"})
+_SLM_EXCLUDED = frozenset({"execute", "write_file", "edit_file", "delete"})
 
 
 def register_ollama_provider(
@@ -35,7 +35,13 @@ def register_ollama_provider(
     thinking models loop (Qwen explicitly warns against it), and it did on CUDA."""
     from deepagents import ProviderProfile, register_provider_profile
 
-    kwargs: dict = {"base_url": base_url, "num_ctx": num_ctx, "num_predict": num_predict}
+    # Without a model profile, Deep Agents sizes context management for 200k-token frontier
+    # models (summarization at 170k) while Ollama truncates silently at num_ctx. The profile
+    # makes summarization fire at 85% of the window the model actually has.
+    kwargs: dict = {
+        "base_url": base_url, "num_ctx": num_ctx, "num_predict": num_predict,
+        "profile": {"max_input_tokens": num_ctx},
+    }
     if temperature is not None:
         kwargs["temperature"] = temperature
     register_provider_profile("ollama", ProviderProfile(init_kwargs=kwargs))
@@ -48,14 +54,11 @@ def apply_variant(variant: str, model: str) -> None:
         return  # keep Deep Agents' built-in profile for this model
     from deepagents import GeneralPurposeSubagentProfile, HarnessProfile, register_harness_profile
 
-    excluded = set(_SLM_EXCLUDED)
-    if variant == "slm-lean":
-        excluded.add("write_todos")  # drop planning too: fewer tools, shorter prompt
     register_harness_profile(
         model,
         HarnessProfile(
             system_prompt_suffix=SLM_SUFFIX,
-            excluded_tools=frozenset(excluded),
+            excluded_tools=_SLM_EXCLUDED,
             general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
         ),
     )

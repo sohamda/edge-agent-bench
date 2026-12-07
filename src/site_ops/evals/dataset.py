@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from ..site_data import HOT_ROOMS_B, REFERENCE_TIME, build_site
 
-DATASET_NAME = "edge-site-ops-v1"
+DATASET_NAME = "edge-site-ops-v2"  # v2: negation-aware scorer references, must_not_mention traps
 DATASET_DESCRIPTION = (
     "Synthetic building-operations questions for the edge agent bench. "
     f"Site snapshot at {REFERENCE_TIME:%Y-%m-%d %H:%M} UTC, seed-fixed. All data synthetic."
@@ -36,12 +36,13 @@ def hottest_floor_b() -> int:
 def build_examples() -> list[dict]:
     examples: list[dict] = []
 
-    def add(question, category, must=(), any_of=(), reference=""):
+    def add(question, category, must=(), any_of=(), must_not=(), reference=""):
         examples.append({
             "inputs": {"question": question},
             "outputs": {
                 "must_mention": list(must),
                 "must_mention_any": [list(group) for group in any_of],
+                "must_not_mention": list(must_not),
                 "reference": reference,
             },
             "metadata": {"category": category},
@@ -71,10 +72,12 @@ def build_examples() -> list[dict]:
         reference="TS-C-1-02 (communication loss, active).")
     add("Is the power quality alarm on panel PNL-A-2 still active?",
         "state_check", ["PNL-A-2"],
-        [("cleared", "not active", "inactive", "no longer", "resolved", "not currently active")],
+        [("cleared", "not active", "inactive", "no longer", "resolved", "not currently active", "normal")],
+        must_not=["still active"],
         reference="No. The voltage sag alarm on PNL-A-2 is cleared.")
     add("How many distinct pieces of equipment have an active critical alarm across the whole site?",
-        "aggregation", ["CH-B1"], [("1", "one", "single")],
+        "aggregation", ["CH-B1"], [("1", "one", "single", "only", "just")],
+        must_not=["two", "three", "four", "zero"],
         reference="One: CH-B1. The critical alarm on CH-A1 is cleared.")
     floor = hottest_floor_b()
     short, word = _ORDINALS[floor]

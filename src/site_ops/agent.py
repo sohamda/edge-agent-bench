@@ -57,17 +57,28 @@ def message_text(msg: Any) -> str:
 
 
 def summarize_run(messages: list) -> dict:
-    """Final answer = last AI message without tool calls. Tool calls are counted on the main thread."""
+    """Final answer = last AI message without tool calls. Tool calls are counted on the main thread.
+    peak_input_tokens is the largest prompt the model saw: a value at or near num_ctx means
+    Ollama truncated the prompt silently, so the run's failure cause is overflow, not the model."""
     tool_calls = [
         tc.get("name") for m in messages if getattr(m, "type", None) == "ai"
         for tc in (getattr(m, "tool_calls", None) or [])
+    ]
+    input_tokens = [
+        (getattr(m, "usage_metadata", None) or {}).get("input_tokens", 0)
+        for m in messages if getattr(m, "type", None) == "ai"
     ]
     answer = ""
     for m in reversed(messages):
         if getattr(m, "type", None) == "ai" and not getattr(m, "tool_calls", None):
             answer = message_text(m)
             break
-    return {"answer": answer.strip(), "tool_calls": tool_calls, "n_tool_calls": len(tool_calls)}
+    return {
+        "answer": answer.strip(),
+        "tool_calls": tool_calls,
+        "n_tool_calls": len(tool_calls),
+        "peak_input_tokens": max(input_tokens, default=0),
+    }
 
 
 async def run_question(agent, question: str, recursion_limit: int = 60, timeout_s: float | None = 600) -> dict:

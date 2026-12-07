@@ -110,9 +110,14 @@ async def main() -> None:
             target, data=data, evaluators=evaluators, experiment_prefix=prefix,
             num_repetitions=args.reps, max_concurrency=args.concurrency, metadata=metadata,
         )
+        # A prompt within 10% of num_ctx almost certainly overflowed: Ollama truncates
+        # silently, so the flag separates "model got the full context and failed" from
+        # "model never saw the whole prompt".
+        ctx_limit = int(0.9 * s.num_ctx) if model.startswith("ollama:") else None
         async for row in results:
             scores = {r.key: r.score for r in row["evaluation_results"]["results"]}
             out = row["run"].outputs or {}
+            peak = out.get("peak_input_tokens")
             records.append({
                 "example_id": str(row["example"].id),
                 "question": row["example"].inputs.get("question"),
@@ -120,6 +125,8 @@ async def main() -> None:
                 "tool_calls": out.get("n_tool_calls"),
                 "latency_s": out.get("latency_s"),
                 "error": out.get("error"),
+                "peak_input_tokens": peak,
+                "truncated": bool(ctx_limit and peak and peak >= ctx_limit),
             })
 
     report = stability_report(records)

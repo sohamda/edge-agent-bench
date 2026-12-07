@@ -88,15 +88,43 @@ def test_word_boundaries_in_alternatives():
     assert check_answer("Only 1: CH-B1", ref)["correct"]
 
 
+def test_negated_mentions_do_not_count():
+    root = {"must_mention": ["CH-B1"], "must_mention_any": [["chiller", "condenser", "compressor"]]}
+    assert not check_answer("It is not the chiller CH-B1; the condenser is fine.", root)["correct"]
+    assert check_answer("Chiller CH-B1 tripped on high condenser pressure.", root)["correct"]
+    # punctuation between the negation and the mention ends its reach
+    assert check_answer("If not addressed, CH-B1's compressor trip will spread.", root)["correct"]
+    state = {"must_mention": ["PNL-A-2"], "must_mention_any": [["cleared", "not active", "resolved"]]}
+    assert not check_answer("The PNL-A-2 alarm is active, not resolved.", state)["correct"]
+    assert check_answer("PNL-A-2 is not active any more.", state)["correct"]  # term may carry its own negation
+
+
+def test_must_not_mention():
+    ref = {"must_mention": ["CH-B1"], "must_mention_any": [["1", "one"]], "must_not_mention": ["two"]}
+    assert not check_answer("Two: CH-B1 and CH-A1 (1 cleared)", ref)["correct"]
+    assert check_answer("One: CH-B1. Not two.", ref)["correct"]  # a negated forbidden term is fine
+
+
+def test_room_ranges_expand():
+    rooms = [f"B-3-{i:02d}" for i in range(1, 7)]
+    ref = {"must_mention": rooms}
+    assert check_answer("AHU-B2 serves rooms B-3-01 to B-3-06.", ref)["correct"]
+    assert check_answer("Rooms B-3-01 through B-3-06.", ref)["correct"]
+    assert not check_answer("Rooms B-3-01 to B-3-03.", ref)["correct"]
+
+
 def test_summarize_run():
     msgs = [
         SimpleNamespace(type="human", content="q"),
-        SimpleNamespace(type="ai", content="", tool_calls=[{"name": "search_alarms"}]),
+        SimpleNamespace(type="ai", content="", tool_calls=[{"name": "search_alarms"}],
+                        usage_metadata={"input_tokens": 900}),
         SimpleNamespace(type="tool", content="{}"),
-        SimpleNamespace(type="ai", content=[{"type": "text", "text": "CH-B1 tripped."}], tool_calls=[]),
+        SimpleNamespace(type="ai", content=[{"type": "text", "text": "CH-B1 tripped."}], tool_calls=[],
+                        usage_metadata={"input_tokens": 1500}),
     ]
     out = summarize_run(msgs)
-    assert out == {"answer": "CH-B1 tripped.", "tool_calls": ["search_alarms"], "n_tool_calls": 1}
+    assert out == {"answer": "CH-B1 tripped.", "tool_calls": ["search_alarms"], "n_tool_calls": 1,
+                   "peak_input_tokens": 1500}
 
 
 def test_stability_report():

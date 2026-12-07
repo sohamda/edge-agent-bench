@@ -71,11 +71,16 @@ stdio (`--transport mcp`).
 | Variant | Changes |
 | --- | --- |
 | `default` | Deep Agents' built-in profile for the model |
-| `slm` | Short working-rules suffix. Hides `execute`, `write_file` and `edit_file`. Disables the general-purpose subagent |
-| `slm-lean` | `slm` plus hiding `write_todos` (no planning tool) |
+| `slm` | Short working-rules suffix. Hides `execute`, `write_file`, `edit_file` and `delete`. Disables the general-purpose subagent |
 
-Every Ollama model also gets an explicit `num_ctx`, because Ollama silently truncates prompts beyond its
-context window. You can apply the same variant to the frontier model. That answers the question of
+(An earlier `slm-lean` variant claimed to also hide `write_todos`, but deepagents 0.7 ships no such
+tool by default, so it was identical to `slm` and has been removed. Treat any slm vs slm-lean result
+pair as two runs of the same configuration — a free estimate of run-to-run noise.)
+
+Every Ollama model also gets an explicit `num_ctx` and a model profile (`max_input_tokens=num_ctx`),
+because Ollama silently truncates prompts beyond its context window and, without the profile, Deep
+Agents' summarization threshold is sized for 200k-token frontier models and never fires. Runs whose
+peak prompt reaches 90% of `num_ctx` are flagged as truncated in the stability report. You can apply the same variant to the frontier model. That answers the question of
 whether SLM tuning also helps the frontier model, or hurts it.
 
 ## Run it
@@ -155,8 +160,7 @@ $E --frontier --toolset raw     --variant default   # 1. frontier baseline on ra
 $E            --toolset raw     --variant default   # 2. SLM, same setup
 $E            --toolset compact --variant default   # 3. tool redesign only
 $E            --toolset compact --variant slm       # 4. + SLM harness profile
-$E            --toolset compact --variant slm-lean  # 5. + no planning tool
-$E --frontier --toolset compact --variant slm       # 6. does the SLM profile hurt the frontier model?
+$E --frontier --toolset compact --variant slm       # 5. does the SLM profile hurt the frontier model?
 ```
 
 Each run:
@@ -221,8 +225,10 @@ How it recovers from failures:
 - Built without model access: the offline checks pass (`tests/test_offline.py`), but the agent and
   experiment scripts have not run end to end yet. Expect small fixes on the first run.
 - The site is synthetic and much smaller than a real building.
-- The deterministic checks are strict about phrasing; for example, a room range like "B-3-01 to B-3-06"
-  fails the AHU-B2 question. Use `JUDGE_MODEL` for those.
+- The deterministic checks are strict about phrasing. They expand room ranges ("B-3-01 to B-3-06"),
+  reject mentions negated within the preceding three words ("not the chiller CH-B1"), and penalize
+  `must_not_mention` traps, but they still miss paraphrases a human would accept. Use `JUDGE_MODEL`
+  for those, and treat the deterministic score as a strict lower bound.
 - Harness profiles are process-global, so run one variant per process (the scripts do).
 - `langchain.mcp` is in beta.
 - Model tags are left to you. Use the tags you actually pull, and record the quantization in the run

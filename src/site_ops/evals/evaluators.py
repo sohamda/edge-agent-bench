@@ -13,24 +13,74 @@ from collections import defaultdict
 from statistics import mean, median
 
 
-def _compact(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+_NEGATIONS = frozenset({
+    "not", "no", "never", "isn't", "aren't", "wasn't", "weren't", "hasn't", "haven't",
+    "hadn't", "doesn't", "don't", "didn't", "won't", "wouldn't", "cannot", "can't",
+    "without", "neither", "nor",
+})
+
+# "B-3-01 to B-3-06" (also "through", en/em dash, bare hyphen, "B-3-01 to 06").
+_RANGE = re.compile(r"([a-z]+(?:-\d+)+-)(\d+)\s*(?:to|through|thru|–|—|-)\s*(?:([a-z]+(?:-\d+)+-))?(\d+)")
+
+
+def _expand_ranges(text: str) -> str:
+    """Append the individual IDs of ranges like 'B-3-01 to B-3-06', so a correct answer
+    given as a range is not scored as missing the rooms in the middle."""
+    parts = [text]
+    for m in _RANGE.finditer(text):
+        p1, a, p2, b = m.groups()
+        if (p2 and p2 != p1) or not a.isdigit() or not b.isdigit():
+            continue
+        lo, hi = int(a), int(b)
+        if 0 < hi - lo <= 50:
+            parts.extend(f"{p1}{i:0{len(a)}d}" for i in range(lo, hi + 1))
+    return " ".join(parts)
+
+
+def _term_regex(term: str) -> re.Pattern | None:
+    """The term's alphanumeric runs in order, separated by any punctuation/spacing, with
+    hard boundaries at both ends: 'AHU-B2' matches 'AHU B2' but '1' does not match 'CH-A1'."""
+    runs = re.findall(r"[a-z0-9]+", term.lower())
+    if not runs:
+        return None
+    return re.compile(r"(?<![a-z0-9])" + r"[^a-z0-9\n]*".join(map(re.escape, runs)) + r"(?![a-z0-9])")
+
+
+def _negated(text: str, start: int) -> bool:
+    """A negation word within the three words before the match, with no punctuation between
+    ('Not the chiller CH-B1' is negated; 'If not addressed, CH-B1 ...' is not)."""
+    words: list[str] = []
+    for tok in reversed(re.findall(r"[a-z0-9']+|[.,;:!?()\n]", text[:start])):
+        if tok in {".", ",", ";", ":", "!", "?", "(", ")", "\n"} or len(words) == 3:
+            break
+        words.append(tok)
+    return any(w in _NEGATIONS for w in words)
 
 
 def check_answer(answer: str, reference: dict) -> dict:
     must = reference.get("must_mention", [])
+    must_not = reference.get("must_not_mention", []) or []
     groups = reference.get("must_mention_any", [])
-    answer_compact, answer_lower = _compact(answer), (answer or "").lower()
-    missing = [m for m in must if _compact(m) not in answer_compact]
-    failed_groups = [
-        g for g in groups
-        if not any(re.search(rf"\b{re.escape(term.lower())}\b", answer_lower) for term in g)
-    ]
+    text = _expand_ranges((answer or "").lower())
+
+    def present(term: str) -> bool:
+        """At least one occurrence that is not preceded by a negation. A term that itself
+        starts with a negation word ('not active') is taken as written."""
+        rx = _term_regex(term)
+        if rx is None:
+            return False
+        self_negated = (term.lower().split() or [""])[0] in _NEGATIONS
+        return any(self_negated or not _negated(text, m.start()) for m in rx.finditer(text))
+
+    missing = [m for m in must if not present(m)]
+    forbidden = [t for t in must_not if present(t)]
+    failed_groups = [g for g in groups if not any(present(term) for term in g)]
     found = 1.0 if not must else (len(must) - len(missing)) / len(must)
     return {
-        "correct": bool((answer or "").strip()) and not missing and not failed_groups,
+        "correct": bool((answer or "").strip()) and not missing and not failed_groups and not forbidden,
         "required_found": round(found, 3),
         "missing": missing,
+        "forbidden": forbidden,
         "failed_groups": failed_groups,
     }
 
@@ -44,6 +94,8 @@ def correct(outputs: dict, reference_outputs: dict) -> dict:
         notes.append(f"run error: {outputs['error']}")
     if r["missing"]:
         notes.append(f"missing: {', '.join(r['missing'])}")
+    if r["forbidden"]:
+        notes.append(f"forbidden: {', '.join(r['forbidden'])}")
     if r["failed_groups"]:
         notes.append("expected one of: " + " | ".join("/".join(g) for g in r["failed_groups"]))
     return {"key": "correct", "score": int(r["correct"]), "comment": "; ".join(notes) or None}
@@ -91,6 +143,7 @@ def stability_report(records: list[dict]) -> dict:
             "mean_tool_calls": round(mean(r.get("tool_calls") or 0 for r in runs), 1),
             "mean_latency_s": round(mean(r.get("latency_s") or 0 for r in runs), 1),
             "errors": sum(1 for r in runs if r.get("error")),
+            "truncated": sum(1 for r in runs if r.get("truncated")),
         })
     per_question.sort(key=lambda q: (q["pass_rate"], q["question"] or ""))
     latencies = [r["latency_s"] for r in records if r.get("latency_s") is not None]
@@ -103,6 +156,8 @@ def stability_report(records: list[dict]) -> dict:
         "pass_all_k": round(sum(q["pass_all"] for q in per_question) / n, 3) if n else None,
         "pass_any_k": round(sum(q["pass_any"] for q in per_question) / n, 3) if n else None,
         "error_rate": round(sum(1 for r in records if r.get("error")) / len(records), 3) if records else None,
+        "truncated_runs": sum(1 for r in records if r.get("truncated")),
+        "peak_input_tokens": max((r.get("peak_input_tokens") or 0 for r in records), default=0) or None,
         "median_tool_calls": median(calls) if calls else None,
         "median_latency_s": median(latencies) if latencies else None,
         "p95_latency_s": _p95(latencies),
@@ -118,6 +173,7 @@ def format_report(report: dict) -> str:
         f"error_rate={o['error_rate']}",
         f"median tool calls={o['median_tool_calls']}  latency median={o['median_latency_s']}s "
         f"p95={o['p95_latency_s']}s",
+        f"truncated runs={o.get('truncated_runs', 0)}  peak input tokens={o.get('peak_input_tokens')}",
         "",
         f"{'pass':>6} {'all':>4} {'calls':>6} {'lat_s':>6}  question",
     ]
