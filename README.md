@@ -152,6 +152,10 @@ start at 0; small requests usually approve within hours). Override `INSTANCE_TYP
 if needed. `aws ec2 stop-instances` stops billing for compute (the disk stays, pennies a day);
 `bash infra/aws/delete_vm.sh` removes everything.
 
+Day-to-day operations — starting a stopped instance (including the capacity-retry loop in
+`infra/aws/retry_start.sh`), syncing code, Ollama settings for 30B-class models, launching
+runs and the gotchas we hit — are in [infra/aws/RUNBOOK.md](infra/aws/RUNBOOK.md).
+
 ## Experiment plan: one change at a time
 
 ```bash
@@ -162,6 +166,9 @@ $E            --toolset compact --variant default   # 3. tool redesign only
 $E            --toolset compact --variant slm       # 4. + SLM harness profile
 $E --frontier --toolset compact --variant slm       # 5. does the SLM profile hurt the frontier model?
 ```
+
+For the model-size question (same harness, bigger models), `scripts/run_scaling_sweep.sh`
+pulls and runs a list of Ollama models back to back on the compact·slm configuration.
 
 Each run:
 - Creates a LangSmith experiment with model, toolset, variant, repetitions, `num_ctx` and GPU name as
