@@ -6,8 +6,12 @@ Two toolsets answer the same questions:
   occurrence, and a full nested topology, as a real line-of-business integration exposes it.
 * compact: shaped for an agent. Alarms grouped per equipment and code, filters, and a
   graph-style context lookup (upstream chain, dependents, related alarms).
+* analytics: compact plus analyze_alarms, a stand-in for the alarm-analytics service
+  (clustering, root-cause correlation) a production BMS runs on top of the raw log.
 
-Comparing the two on the same model shows how much tool design alone is worth.
+Comparing raw and compact on the same model shows how much tool design alone is worth;
+comparing compact and analytics shows whether the model can do the root-cause
+correlation itself or needs the analytics service as a tool.
 """
 
 from __future__ import annotations
@@ -333,6 +337,65 @@ def get_equipment_context(equipment_id: str) -> dict:
         "active_alarms": [_public(r) for r in grouped if r["equipment_id"] == e.id],
         "upstream_active_alarms": [_public(r) for r in grouped if r["equipment_id"] in upstream_ids],
     }
+
+
+def _alarmed_root(e: Equipment, alarmed: set[str], equipment: dict[str, Equipment]) -> str:
+    """The most upstream equipment with an active alarm, following monitors then served_by;
+    the equipment itself when nothing alarmed is upstream."""
+    root = e.id
+    nxt = e.monitors or e.served_by
+    while nxt:
+        if nxt in alarmed:
+            root = nxt
+        nxt = equipment[nxt].served_by
+    return root
+
+
+def analyze_alarms(building=None) -> dict:
+    """Stand-in for the alarm-analytics service a production BMS runs on top of the raw log.
+
+    Clusters active alarms by topology: every alarm joins the cluster of the most upstream
+    alarmed equipment in its supply chain, so a tripped chiller claims the AHU and zone alarms
+    it caused. The onset order (root alarmed first) is reported as evidence. Removing this tool
+    from a toolset asks the model to do the same correlation itself from the raw lookups.
+    """
+    b = norm_building(building)
+    site = build_site()
+    active = [r for r in _grouped_alarms() if r["state"] == "active" and (b is None or r["building"] == b)]
+    # Informational events (operator overrides, mode changes) are operational, not faults:
+    # they neither join a fault's cluster nor count as a root, like a real analytics service.
+    alarmed = {r["equipment_id"] for r in active if r["severity"] != "info"}
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for r in active:
+        if r["severity"] == "info":
+            groups[r["equipment_id"]].append(r)
+        else:
+            groups[_alarmed_root(site.equipment[r["equipment_id"]], alarmed, site.equipment)].append(r)
+    clusters = []
+    for root_id, rows in groups.items():
+        root_rows = sorted((r for r in rows if r["equipment_id"] == root_id),
+                           key=lambda r: SEVERITY_RANK[r["severity"]])
+        downstream = [r for r in rows if r["equipment_id"] != root_id]
+        cluster = {
+            "probable_root_cause": _public(root_rows[0]) if root_rows else None,
+            "affected_equipment": len({r["equipment_id"] for r in rows}),
+            "correlated_alarms": [_public(r) for r in downstream[:20]],
+        }
+        if len(downstream) > 20:
+            cluster["note"] = f"{len(downstream) - 20} more correlated alarms not shown."
+        if downstream and root_rows:
+            cluster["evidence"] = (
+                f"{root_id} alarmed at {root_rows[0]['first_seen']}, before the earliest correlated alarm "
+                f"({min(r['first_seen'] for r in downstream)}), and all correlated equipment is downstream "
+                f"of {root_id}."
+            )
+        else:
+            cluster["evidence"] = "No active alarms up or down the supply chain: independent issue."
+        clusters.append(cluster)
+    clusters.sort(key=lambda c: (-c["affected_equipment"],
+                                 SEVERITY_RANK[c["probable_root_cause"]["severity"]]
+                                 if c["probable_root_cause"] else len(SEVERITY_RANK)))
+    return {"scope": f"Building {b}" if b else "Whole site", "clusters": clusters}
 
 
 def alarm_summary(building=None) -> dict:

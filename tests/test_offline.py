@@ -120,11 +120,11 @@ def test_summarize_run():
                         usage_metadata={"input_tokens": 900}),
         SimpleNamespace(type="tool", content="{}"),
         SimpleNamespace(type="ai", content=[{"type": "text", "text": "CH-B1 tripped."}], tool_calls=[],
-                        usage_metadata={"input_tokens": 1500}),
+                        usage_metadata={"input_tokens": 1500, "output_tokens": 60}),
     ]
     out = summarize_run(msgs)
     assert out == {"answer": "CH-B1 tripped.", "tool_calls": ["search_alarms"], "n_tool_calls": 1,
-                   "peak_input_tokens": 1500}
+                   "peak_input_tokens": 1500, "total_tokens": 2460}
 
 
 def test_run_question_records_ttft():
@@ -150,10 +150,31 @@ def test_run_question_records_ttft():
 
 
 def test_stability_report():
-    recs = [{"example_id": e, "question": e, "correct": c, "tool_calls": 3, "latency_s": 2.0, "error": None}
-            for e, c in [("a", 1), ("a", 1), ("b", 1), ("b", 0)]]
-    o = stability_report(recs)["overall"]
+    recs = [{"example_id": e, "question": e, "correct": c, "tool_calls": 3, "latency_s": 2.0, "error": None,
+             "total_tokens": t}
+            for e, c, t in [("a", 1, 1000), ("a", 1, 2500), ("b", 1, 1200), ("b", 0, 1300)]]
+    report = stability_report(recs)
+    o = report["overall"]
     assert o["pass_at_1"] == 0.75 and o["pass_all_k"] == 0.5 and o["pass_any_k"] == 1.0
+    # token spread: largest over smallest repetition of the same question ("a": 2500/1000)
+    assert o["median_tokens"] == 1250 and o["max_token_spread"] == 2.5
+    spreads = {q["question"]: q["token_spread"] for q in report["per_question"]}
+    assert spreads == {"a": 2.5, "b": 1.08}
+
+
+def test_analyze_alarms_clusters_the_cascade():
+    res = impl.analyze_alarms()
+    top = res["clusters"][0]
+    assert top["probable_root_cause"]["equipment_id"] == "CH-B1"
+    assert top["affected_equipment"] == 14  # chiller + 2 AHUs + 11 zone sensors
+    correlated = {r["equipment_id"] for r in top["correlated_alarms"]}
+    assert {"AHU-B1", "AHU-B2", "TS-B-3-01"} <= correlated
+    assert "CH-B1 alarmed at" in top["evidence"]
+    # independent issues stay clusters of one
+    singles = {c["probable_root_cause"]["equipment_id"] for c in res["clusters"] if not c["correlated_alarms"]}
+    assert {"AHU-A2", "VAV-C-3-04", "TS-C-1-02"} <= singles
+    only_c = impl.analyze_alarms(building="C")
+    assert {c["probable_root_cause"]["equipment_id"] for c in only_c["clusters"]} == {"VAV-C-3-04", "TS-C-1-02"}
 
 
 def payload_sizes() -> dict:

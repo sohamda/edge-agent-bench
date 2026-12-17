@@ -134,6 +134,7 @@ def stability_report(records: list[dict]) -> dict:
     per_question = []
     for runs in by_example.values():
         passes = [bool(r.get("correct")) for r in runs]
+        toks = [r["total_tokens"] for r in runs if r.get("total_tokens")]
         per_question.append({
             "question": runs[0].get("question"),
             "runs": len(runs),
@@ -143,12 +144,17 @@ def stability_report(records: list[dict]) -> dict:
             "mean_tool_calls": round(mean(r.get("tool_calls") or 0 for r in runs), 1),
             "mean_latency_s": round(mean(r.get("latency_s") or 0 for r in runs), 1),
             "mean_ttft_s": round(mean(ts), 2) if (ts := [r["ttft_s"] for r in runs if r.get("ttft_s")]) else None,
+            "mean_tokens": round(mean(toks)) if toks else None,
+            # Largest over smallest rep: 2.0 means one repetition cost twice another, the
+            # instability signature (same question, same model) the report is meant to surface.
+            "token_spread": round(max(toks) / min(toks), 2) if len(toks) >= 2 else None,
             "errors": sum(1 for r in runs if r.get("error")),
             "truncated": sum(1 for r in runs if r.get("truncated")),
         })
     per_question.sort(key=lambda q: (q["pass_rate"], q["question"] or ""))
     latencies = [r["latency_s"] for r in records if r.get("latency_s") is not None]
     ttfts = [r["ttft_s"] for r in records if r.get("ttft_s") is not None]
+    tokens = [r["total_tokens"] for r in records if r.get("total_tokens")]
     calls = [r.get("tool_calls") or 0 for r in records]
     n = len(per_question)
     overall = {
@@ -165,6 +171,10 @@ def stability_report(records: list[dict]) -> dict:
         "p95_latency_s": _p95(latencies),
         "median_ttft_s": round(median(ttfts), 2) if ttfts else None,
         "p95_ttft_s": _p95(ttfts),
+        "median_tokens": round(median(tokens)) if tokens else None,
+        "p95_tokens": _p95(tokens),
+        "max_token_spread": max((q["token_spread"] for q in per_question
+                                 if q.get("token_spread") is not None), default=None),
     }
     return {"overall": overall, "per_question": per_question}
 
@@ -177,11 +187,15 @@ def format_report(report: dict) -> str:
         f"error_rate={o['error_rate']}",
         f"median tool calls={o['median_tool_calls']}  latency median={o['median_latency_s']}s "
         f"p95={o['p95_latency_s']}s  ttft median={o.get('median_ttft_s')}s p95={o.get('p95_ttft_s')}s",
+        f"tokens per run median={o.get('median_tokens')} p95={o.get('p95_tokens')}  "
+        f"worst rep-to-rep spread={o.get('max_token_spread')}x",
         f"truncated runs={o.get('truncated_runs', 0)}  peak input tokens={o.get('peak_input_tokens')}",
         "",
-        f"{'pass':>6} {'all':>4} {'calls':>6} {'lat_s':>6}  question",
+        f"{'pass':>6} {'all':>4} {'calls':>6} {'lat_s':>6} {'tokx':>5}  question",
     ]
     for q in report["per_question"]:
+        spread = q.get("token_spread")
         lines.append(f"{q['pass_rate']:>6} {'Y' if q['pass_all'] else 'n':>4} {q['mean_tool_calls']:>6} "
-                     f"{q['mean_latency_s']:>6}  {(q['question'] or '')[:80]}")
+                     f"{q['mean_latency_s']:>6} {spread if spread is not None else '-':>5}  "
+                     f"{(q['question'] or '')[:80]}")
     return "\n".join(lines)

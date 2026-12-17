@@ -97,7 +97,23 @@ def alarm_summary(building: Optional[str] = None) -> str:
     return _call(impl.alarm_summary, building)
 
 
+def analyze_alarms(building: Optional[str] = None) -> str:
+    """Cluster the active alarms by probable root cause, using the equipment topology.
+
+    Groups active alarms whose equipment shares an alarmed upstream source (sensor -> VAV ->
+    air handling unit -> chiller). Each cluster names the probable root cause (the most upstream
+    equipment with an active alarm), the correlated downstream alarms, and the onset order as
+    evidence. A cluster with no correlated alarms is an independent issue. building optionally
+    limits the analysis to one building, such as "B".
+    """
+    return _call(impl.analyze_alarms, building)
+
+
 TOOLSETS = {
     "raw": [get_alarms, get_site_topology, get_equipment_details],
     "compact": [search_alarms, find_equipment, get_equipment_context, alarm_summary],
+    # compact plus the alarm-analytics service a production BMS provides. Comparing
+    # "analytics" with "compact" measures what such a service is worth to the model:
+    # can an SLM do the root-cause correlation itself, or does it need the tool?
+    "analytics": [search_alarms, find_equipment, get_equipment_context, alarm_summary, analyze_alarms],
 }

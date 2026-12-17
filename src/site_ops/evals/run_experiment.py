@@ -23,13 +23,14 @@ from site_ops.config import load_settings
 from site_ops.evals.dataset import DATASET_NAME
 from site_ops.evals.evaluators import EVALUATORS, format_report, stability_report
 from site_ops.profiles import VARIANTS, setup_profiles
+from site_ops.toolsets import TOOLSETS
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", help="provider:model; defaults to MODEL (or FRONTIER_MODEL with --frontier)")
     p.add_argument("--frontier", action="store_true", help="use FRONTIER_MODEL")
-    p.add_argument("--toolset", choices=["raw", "compact"])
+    p.add_argument("--toolset", choices=list(TOOLSETS))
     p.add_argument("--variant", choices=VARIANTS)
     p.add_argument("--reps", type=int, default=4, help="repetitions per example")
     p.add_argument("--concurrency", type=int, default=1, help="parallel runs; keep 1 for quality runs on one GPU")
@@ -125,6 +126,7 @@ async def main() -> None:
                 "tool_calls": out.get("n_tool_calls"),
                 "latency_s": out.get("latency_s"),
                 "ttft_s": out.get("ttft_s"),
+                "total_tokens": out.get("total_tokens"),
                 "error": out.get("error"),
                 "peak_input_tokens": peak,
                 "truncated": bool(ctx_limit and peak and peak >= ctx_limit),

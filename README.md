@@ -42,12 +42,19 @@ The alarm log has about 490 records, one per occurrence. It contains these incid
 References are computed from the site data. The checks are outcome-based (the answer names the right
 equipment and facts), not tool-order based.
 
-## The two toolsets: the tool-design experiment
+## The toolsets: the tool-design experiment
 
 | Toolset | Tools | Shape |
 | --- | --- | --- |
 | `raw` | `get_alarms(page)`, `get_site_topology()`, `get_equipment_details(id)` | Line-of-business style: paged log with a verbose record per occurrence, full nested topology |
 | `compact` | `search_alarms(...)`, `find_equipment(...)`, `get_equipment_context(id)`, `alarm_summary(...)` | Agent-friendly: alarms grouped per equipment and code, filters, and a graph-style lookup of the upstream chain and its alarms |
+| `analytics` | compact + `analyze_alarms(building)` | Compact plus a stand-in for the alarm-analytics service (topology-aware clustering, probable root cause with onset evidence) a production BMS runs on top of the raw log |
+
+Comparing `raw` and `compact` measures what tool *shape* is worth. Comparing `compact` and
+`analytics` measures what a *missing domain service* is worth: with the tool, root-cause
+questions become one call; without it, the model must do the correlation itself from the
+lookups. Running that pair per model size shows which models can substitute reasoning for
+the missing service — useful when the real deployment doesn't expose such a service yet.
 
 Payload sizes from `tests/test_offline.py`, in characters:
 
@@ -165,6 +172,7 @@ $E            --toolset raw     --variant default   # 2. SLM, same setup
 $E            --toolset compact --variant default   # 3. tool redesign only
 $E            --toolset compact --variant slm       # 4. + SLM harness profile
 $E --frontier --toolset compact --variant slm       # 5. does the SLM profile hurt the frontier model?
+$E            --toolset analytics --variant slm     # 6. is a missing domain service (alarm analytics) the root-cause bottleneck?
 ```
 
 For the model-size question (same harness, bigger models), `scripts/run_scaling_sweep.sh`
@@ -175,6 +183,9 @@ Each run:
   metadata. Use the dataset's compare view to diff runs side by side.
 - Prints a stability report and saves it to `results/`. The report shows `pass@1` (mean over all runs)
   and `pass^k` (share of questions that pass in every repetition), since averages hide failures.
+  It also reports latency and time-to-first-token (median, p95) and tokens per run (median, p95,
+  and the worst rep-to-rep spread: a spread of 2.0 means the same question cost twice the tokens
+  in one repetition as in another — the instability signature to chase in traces).
   It also shows the error rate, median tool calls, and median and p95 latency.
 
 Useful flags:

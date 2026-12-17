@@ -59,15 +59,18 @@ def message_text(msg: Any) -> str:
 def summarize_run(messages: list) -> dict:
     """Final answer = last AI message without tool calls. Tool calls are counted on the main thread.
     peak_input_tokens is the largest prompt the model saw: a value at or near num_ctx means
-    Ollama truncated the prompt silently, so the run's failure cause is overflow, not the model."""
+    Ollama truncated the prompt silently, so the run's failure cause is overflow, not the model.
+    total_tokens is what the whole run consumed across every model call (inputs are resent each
+    step, so they dominate): the per-run cost whose rep-to-rep spread measures instability."""
     tool_calls = [
         tc.get("name") for m in messages if getattr(m, "type", None) == "ai"
         for tc in (getattr(m, "tool_calls", None) or [])
     ]
-    input_tokens = [
-        (getattr(m, "usage_metadata", None) or {}).get("input_tokens", 0)
+    usage = [
+        getattr(m, "usage_metadata", None) or {}
         for m in messages if getattr(m, "type", None) == "ai"
     ]
+    input_tokens = [u.get("input_tokens", 0) for u in usage]
     answer = ""
     for m in reversed(messages):
         if getattr(m, "type", None) == "ai" and not getattr(m, "tool_calls", None):
@@ -78,6 +81,7 @@ def summarize_run(messages: list) -> dict:
         "tool_calls": tool_calls,
         "n_tool_calls": len(tool_calls),
         "peak_input_tokens": max(input_tokens, default=0),
+        "total_tokens": sum(u.get("input_tokens", 0) + u.get("output_tokens", 0) for u in usage),
     }
 
 
