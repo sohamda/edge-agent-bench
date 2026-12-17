@@ -85,17 +85,35 @@ async def run_question(agent, question: str, recursion_limit: int = 60, timeout_
     """Never raises: SLM failure modes (recursion limit, malformed tool calls, server errors) are
     returned as an error so an experiment scores them as failures instead of stopping.
     timeout_s bounds the whole run: an LLM HTTP call that never returns (a dead connection after
-    the machine sleeps, a wedged server) would otherwise block the experiment forever."""
+    the machine sleeps, a wedged server) would otherwise block the experiment forever.
+    ttft_s is the time to the first token the model streams (text or tool call): the
+    operator-perceived responsiveness of an integrated chat, as opposed to latency_s, the full
+    run. None when the provider does not stream."""
     import asyncio
 
     start = time.perf_counter()
-    try:
-        coro = agent.ainvoke(
+    ttft: float | None = None
+    state: dict | None = None
+
+    async def _run() -> None:
+        nonlocal ttft, state
+        async for mode, chunk in agent.astream(
             {"messages": [{"role": "user", "content": question}]},
             config={"recursion_limit": recursion_limit},
-        )
-        result = await (asyncio.wait_for(coro, timeout_s) if timeout_s else coro)
-        out = summarize_run(result["messages"])
+            stream_mode=["messages", "values"],
+        ):
+            if mode == "messages" and ttft is None:
+                msg = chunk[0] if isinstance(chunk, tuple) else chunk
+                if getattr(msg, "content", None) or getattr(msg, "tool_call_chunks", None):
+                    ttft = round(time.perf_counter() - start, 3)
+            elif mode == "values":
+                state = chunk
+
+    try:
+        await (asyncio.wait_for(_run(), timeout_s) if timeout_s else _run())
+        if state is None:
+            raise RuntimeError("stream ended without a final state")
+        out = summarize_run(state["messages"])
         out["error"] = None
     except TimeoutError:
         out = {"answer": "", "tool_calls": [], "n_tool_calls": 0,
@@ -103,4 +121,5 @@ async def run_question(agent, question: str, recursion_limit: int = 60, timeout_
     except Exception as exc:  # noqa: BLE001
         out = {"answer": "", "tool_calls": [], "n_tool_calls": 0, "error": f"{type(exc).__name__}: {exc}"[:500]}
     out["latency_s"] = round(time.perf_counter() - start, 2)
+    out["ttft_s"] = ttft
     return out

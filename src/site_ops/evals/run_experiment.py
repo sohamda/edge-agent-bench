@@ -124,6 +124,7 @@ async def main() -> None:
                 "correct": scores.get("correct", 0),
                 "tool_calls": out.get("n_tool_calls"),
                 "latency_s": out.get("latency_s"),
+                "ttft_s": out.get("ttft_s"),
                 "error": out.get("error"),
                 "peak_input_tokens": peak,
                 "truncated": bool(ctx_limit and peak and peak >= ctx_limit),

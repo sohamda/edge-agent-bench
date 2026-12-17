@@ -142,11 +142,13 @@ def stability_report(records: list[dict]) -> dict:
             "pass_any": any(passes),
             "mean_tool_calls": round(mean(r.get("tool_calls") or 0 for r in runs), 1),
             "mean_latency_s": round(mean(r.get("latency_s") or 0 for r in runs), 1),
+            "mean_ttft_s": round(mean(ts), 2) if (ts := [r["ttft_s"] for r in runs if r.get("ttft_s")]) else None,
             "errors": sum(1 for r in runs if r.get("error")),
             "truncated": sum(1 for r in runs if r.get("truncated")),
         })
     per_question.sort(key=lambda q: (q["pass_rate"], q["question"] or ""))
     latencies = [r["latency_s"] for r in records if r.get("latency_s") is not None]
+    ttfts = [r["ttft_s"] for r in records if r.get("ttft_s") is not None]
     calls = [r.get("tool_calls") or 0 for r in records]
     n = len(per_question)
     overall = {
@@ -161,6 +163,8 @@ def stability_report(records: list[dict]) -> dict:
         "median_tool_calls": median(calls) if calls else None,
         "median_latency_s": median(latencies) if latencies else None,
         "p95_latency_s": _p95(latencies),
+        "median_ttft_s": round(median(ttfts), 2) if ttfts else None,
+        "p95_ttft_s": _p95(ttfts),
     }
     return {"overall": overall, "per_question": per_question}
 
@@ -172,7 +176,7 @@ def format_report(report: dict) -> str:
         f"pass@1={o['pass_at_1']}  pass^k (every repetition)={o['pass_all_k']}  pass_any={o['pass_any_k']}  "
         f"error_rate={o['error_rate']}",
         f"median tool calls={o['median_tool_calls']}  latency median={o['median_latency_s']}s "
-        f"p95={o['p95_latency_s']}s",
+        f"p95={o['p95_latency_s']}s  ttft median={o.get('median_ttft_s')}s p95={o.get('p95_ttft_s')}s",
         f"truncated runs={o.get('truncated_runs', 0)}  peak input tokens={o.get('peak_input_tokens')}",
         "",
         f"{'pass':>6} {'all':>4} {'calls':>6} {'lat_s':>6}  question",

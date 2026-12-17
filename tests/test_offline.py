@@ -127,6 +127,28 @@ def test_summarize_run():
                    "peak_input_tokens": 1500}
 
 
+def test_run_question_records_ttft():
+    import asyncio
+
+    from site_ops.agent import run_question
+
+    final = [
+        SimpleNamespace(type="human", content="q"),
+        SimpleNamespace(type="ai", content="CH-B1 tripped.", tool_calls=[], usage_metadata={"input_tokens": 100}),
+    ]
+
+    class StubAgent:
+        async def astream(self, _input, config=None, stream_mode=None):
+            await asyncio.sleep(0.01)
+            yield "messages", (SimpleNamespace(content="CH", tool_call_chunks=None), {})
+            yield "values", {"messages": final}
+
+    out = asyncio.run(run_question(StubAgent(), "q", timeout_s=5))
+    assert out["answer"] == "CH-B1 tripped." and out["error"] is None
+    # latency_s is rounded to 2 decimals, ttft_s to 3, so allow the rounding step
+    assert out["ttft_s"] is not None and 0 < out["ttft_s"] <= out["latency_s"] + 0.01
+
+
 def test_stability_report():
     recs = [{"example_id": e, "question": e, "correct": c, "tool_calls": 3, "latency_s": 2.0, "error": None}
             for e, c in [("a", 1), ("a", 1), ("b", 1), ("b", 0)]]
