@@ -17,6 +17,61 @@ Rules:
 - Cleared alarms are history, not current problems.
 - End with a short, direct answer to the question."""
 
+ARCHITECTURES = ("flat", "subagents")
+
+ORCHESTRATOR_PROMPT = f"""You are the operations assistant for the building management system of {SITE_NAME}.
+Operators ask about equipment, alarms and how equipment is connected.
+
+You have no data tools yourself. Delegate each piece of work to a specialist with the task tool:
+- alarm-triage: what alarms are active, where, how severe.
+- root-cause: why a room or piece of equipment has a problem (traces the supply chain).
+- site-lookup: find equipment by location or type and how it is connected.
+
+Rules:
+- Send one clear question per task call. Several task calls are fine.
+- Answer from the specialists' reports only. Use exact equipment IDs from the reports. Never invent IDs.
+- Say whether each alarm you mention is active or cleared. Cleared alarms are history, not current problems.
+- End with a short, direct answer to the question."""
+
+_GROUNDING = ("Answer only the question you are given, from tool results only. Use exact equipment IDs "
+              "from tool results, such as AHU-B2, and say whether each alarm you mention is active or "
+              "cleared. Reply with a short factual report.")
+
+# Mirrors the customer pattern under study: one deep agent with task-specific sub-agents, each
+# with its own prompt and its own subset of the full tool set. tool_names are intersected with
+# the active toolset, so the analytics service joins the specialists when the toolset has it.
+SUBAGENT_SPECS = (
+    {
+        "name": "alarm-triage",
+        "description": ("Reports alarms: counts, severity and the most severe items for the site, a "
+                        "building, a floor or one piece of equipment, active or cleared. Give it one "
+                        "specific question about alarms."),
+        "system_prompt": f"You are the alarm-triage specialist for {SITE_NAME}. Prefer search_alarms "
+                         f"with filters and alarm_summary over listing everything. {_GROUNDING}",
+        "tool_names": ("search_alarms", "alarm_summary", "analyze_alarms"),
+    },
+    {
+        "name": "root-cause",
+        "description": ("Explains why a room or piece of equipment has a problem by tracing the supply "
+                        "chain and its alarms. Give it one target, such as: why is room B-3-04 warm."),
+        "system_prompt": f"You are the root-cause specialist for {SITE_NAME}. Call get_equipment_context "
+                         f"on the affected equipment and follow upstream_active_alarms up the supply chain "
+                         f"(sensor -> VAV -> air handling unit -> chiller). Name the probable root cause "
+                         f"and the evidence. {_GROUNDING}",
+        "tool_names": ("get_equipment_context", "search_alarms", "analyze_alarms"),
+    },
+    {
+        "name": "site-lookup",
+        "description": ("Finds equipment by building, floor, room or type, and reports how it is "
+                        "connected (what serves what). Give it one lookup, such as: which rooms does "
+                        "AHU-B2 serve."),
+        "system_prompt": f"You are the site-lookup specialist for {SITE_NAME}. Find equipment with "
+                         f"find_equipment and use get_equipment_context for how something is connected. "
+                         f"{_GROUNDING}",
+        "tool_names": ("find_equipment", "get_equipment_context"),
+    },
+)
+
 
 def make_tools(toolset: str) -> list:
     from langchain_core.tools import tool
@@ -26,15 +81,42 @@ def make_tools(toolset: str) -> list:
     return [tool(fn) for fn in TOOLSETS[toolset]]
 
 
-def build_agent(model: str, toolset: str = "compact", tools: list | None = None):
+def make_subagents(tools: list) -> list[dict]:
+    """Partition the toolset into the specialists' subsets by tool name. Tools the toolset does
+    not have are skipped; a specialist that would end up with no tools is an error, because the
+    orchestrator's prompt promises it exists."""
+    by_name = {(getattr(t, "name", None) or getattr(t, "__name__", "")): t for t in tools}
+    subagents, empty = [], []
+    for spec in SUBAGENT_SPECS:
+        present = [by_name[n] for n in spec["tool_names"] if n in by_name]
+        if not present:
+            empty.append(spec["name"])
+        subagents.append({"name": spec["name"], "description": spec["description"],
+                          "system_prompt": spec["system_prompt"], "tools": present})
+    if empty:
+        raise ValueError(f"The toolset has no tools for sub-agent(s) {empty}: "
+                         f"the subagents architecture needs the compact or analytics toolset.")
+    return subagents
+
+
+def build_agent(model: str, toolset: str = "compact", tools: list | None = None,
+                architecture: str = "flat"):
     """The default backend (StateBackend) keeps the agent's files in graph state, not on the host disk,
-    so threads and users don't see each other's files. Call profiles.setup_profiles first."""
+    so threads and users don't see each other's files. Call profiles.setup_profiles first.
+    architecture "flat" is one agent with every tool; "subagents" mirrors the customer design:
+    an orchestrator with no data tools that delegates to task-specific specialists."""
     from deepagents import create_deep_agent
 
+    tools = tools if tools is not None else make_tools(toolset)
+    if architecture == "flat":
+        return create_deep_agent(model=model, tools=tools, system_prompt=SYSTEM_PROMPT)
+    if architecture != "subagents":
+        raise ValueError(f"Unknown architecture '{architecture}'. Choose from {ARCHITECTURES}.")
     return create_deep_agent(
         model=model,
-        tools=tools if tools is not None else make_tools(toolset),
-        system_prompt=SYSTEM_PROMPT,
+        tools=[],
+        subagents=make_subagents(tools),
+        system_prompt=ORCHESTRATOR_PROMPT,
     )
 
 
@@ -92,18 +174,23 @@ async def run_question(agent, question: str, recursion_limit: int = 60, timeout_
     the machine sleeps, a wedged server) would otherwise block the experiment forever.
     ttft_s is the time to the first token the model streams (text or tool call): the
     operator-perceived responsiveness of an integrated chat, as opposed to latency_s, the full
-    run. None when the provider does not stream."""
+    run. None when the provider does not stream.
+    total_tokens from summarize_run covers the main thread only; the usage callback sees every
+    model call including sub-agents, so its total replaces it whenever the provider reports usage."""
     import asyncio
+
+    from langchain_core.callbacks import UsageMetadataCallbackHandler
 
     start = time.perf_counter()
     ttft: float | None = None
     state: dict | None = None
+    usage_cb = UsageMetadataCallbackHandler()
 
     async def _run() -> None:
         nonlocal ttft, state
         async for mode, chunk in agent.astream(
             {"messages": [{"role": "user", "content": question}]},
-            config={"recursion_limit": recursion_limit},
+            config={"recursion_limit": recursion_limit, "callbacks": [usage_cb]},
             stream_mode=["messages", "values"],
         ):
             if mode == "messages" and ttft is None:
@@ -126,4 +213,10 @@ async def run_question(agent, question: str, recursion_limit: int = 60, timeout_
         out = {"answer": "", "tool_calls": [], "n_tool_calls": 0, "error": f"{type(exc).__name__}: {exc}"[:500]}
     out["latency_s"] = round(time.perf_counter() - start, 2)
     out["ttft_s"] = ttft
+    all_calls = sum(
+        u.get("total_tokens") or (u.get("input_tokens", 0) + u.get("output_tokens", 0))
+        for u in usage_cb.usage_metadata.values()
+    )
+    if all_calls:
+        out["total_tokens"] = all_calls
     return out

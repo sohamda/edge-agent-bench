@@ -18,7 +18,7 @@ from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
-from site_ops.agent import build_agent, make_tools, run_question
+from site_ops.agent import ARCHITECTURES, build_agent, make_tools, run_question
 from site_ops.config import load_settings
 from site_ops.evals.dataset import DATASET_NAME
 from site_ops.evals.evaluators import EVALUATORS, format_report, stability_report
@@ -32,6 +32,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--frontier", action="store_true", help="use FRONTIER_MODEL")
     p.add_argument("--toolset", choices=list(TOOLSETS))
     p.add_argument("--variant", choices=VARIANTS)
+    p.add_argument("--architecture", choices=ARCHITECTURES, default="flat",
+                   help="flat: one agent with every tool; subagents: an orchestrator delegating "
+                        "to task specialists (the customer design)")
     p.add_argument("--reps", type=int, default=4, help="repetitions per example")
     p.add_argument("--concurrency", type=int, default=1, help="parallel runs; keep 1 for quality runs on one GPU")
     p.add_argument("--transport", choices=["inprocess", "mcp"], default="inprocess",
@@ -89,9 +92,11 @@ async def main() -> None:
 
         evaluators.append(make_judge(s.judge_model))
     short = model.split(":", 1)[-1].replace("/", "-").replace(":", "-")
-    prefix = args.prefix or f"{short}-{s.toolset}-{s.variant}"
+    arch_tag = "" if args.architecture == "flat" else f"-{args.architecture}"
+    prefix = args.prefix or f"{short}-{s.toolset}-{s.variant}{arch_tag}"
     metadata = {k: v for k, v in {
-        "model": model, "toolset": s.toolset, "harness_variant": s.variant, "transport": args.transport,
+        "model": model, "toolset": s.toolset, "harness_variant": s.variant,
+        "architecture": args.architecture, "transport": args.transport,
         "repetitions": args.reps, "concurrency": args.concurrency, "dataset": args.dataset,
         "num_ctx": s.num_ctx if model.startswith("ollama:") else None, "gpu": _gpu_name(),
     }.items() if v is not None}
@@ -99,7 +104,7 @@ async def main() -> None:
     records = []
     async with AsyncExitStack() as stack:
         tools = await _mcp_tools(s.toolset, stack) if args.transport == "mcp" else make_tools(s.toolset)
-        agent = build_agent(model, s.toolset, tools=tools)
+        agent = build_agent(model, s.toolset, tools=tools, architecture=args.architecture)
         if model.startswith("ollama:"):
             print("Warming up the model ...")
             await _warm_up(model, s.ollama_base_url, s.num_ctx, s.num_predict)

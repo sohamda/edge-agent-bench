@@ -90,6 +90,22 @@ Agents' summarization threshold is sized for 200k-token frontier models and neve
 peak prompt reaches 90% of `num_ctx` are flagged as truncated in the stability report. You can apply the same variant to the frontier model. That answers the question of
 whether SLM tuning also helps the frontier model, or hurts it.
 
+## Agent architectures (flat vs sub-agents)
+
+`--architecture` picks how the agent is wired, orthogonally to the toolset and the harness variant:
+
+| Architecture | Shape |
+| --- | --- |
+| `flat` (default) | One agent holding every tool of the toolset |
+| `subagents` | An orchestrator with no data tools that delegates via the `task` tool to three specialists — `alarm-triage`, `root-cause` and `site-lookup` — each with its own prompt and its own subset of the toolset |
+
+The sub-agent design mirrors a common production pattern (task-specific sub-agents over one tool
+pool) and lets you measure what delegation costs an SLM: every hop is a chance to lose the thread,
+and the handback compresses what the specialist saw. Token totals include the sub-agents' model
+calls (collected by a usage callback across threads), so flat vs subagents token numbers are
+comparable; `peak_input_tokens` and the truncation flag remain main-thread only. The `raw` toolset
+has no tools the specialists use, so `subagents` requires `compact` or `analytics`.
+
 ## Run it
 
 Requirements: Python 3.11+, [uv](https://docs.astral.sh/uv/), a LangSmith API key (cloud or
@@ -173,6 +189,7 @@ $E            --toolset compact --variant default   # 3. tool redesign only
 $E            --toolset compact --variant slm       # 4. + SLM harness profile
 $E --frontier --toolset compact --variant slm       # 5. does the SLM profile hurt the frontier model?
 $E            --toolset analytics --variant slm     # 6. is a missing domain service (alarm analytics) the root-cause bottleneck?
+$E            --toolset compact --variant slm --architecture subagents   # 7. what does the sub-agent design cost an SLM?
 ```
 
 For the model-size question (same harness, bigger models), `scripts/run_scaling_sweep.sh`

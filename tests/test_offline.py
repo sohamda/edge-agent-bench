@@ -149,6 +149,35 @@ def test_run_question_records_ttft():
     assert out["ttft_s"] is not None and 0 < out["ttft_s"] <= out["latency_s"] + 0.01
 
 
+def test_make_subagents_partitions_the_toolset():
+    from site_ops.agent import SUBAGENT_SPECS, make_subagents
+    from site_ops.toolsets import TOOLSETS
+
+    def names(fns):
+        return [getattr(f, "__name__") for f in fns]
+
+    subs = make_subagents(TOOLSETS["compact"])
+    by_name = {s["name"]: s for s in subs}
+    assert set(by_name) == {"alarm-triage", "root-cause", "site-lookup"}
+    assert names(by_name["alarm-triage"]["tools"]) == ["search_alarms", "alarm_summary"]
+    assert names(by_name["site-lookup"]["tools"]) == ["find_equipment", "get_equipment_context"]
+    assert all(s["description"] and s["system_prompt"] for s in subs)
+    # the analytics toolset adds the analytics service to the alarm specialists
+    analytics = {s["name"]: s for s in make_subagents(TOOLSETS["analytics"])}
+    assert "analyze_alarms" in names(analytics["alarm-triage"]["tools"])
+    assert "analyze_alarms" in names(analytics["root-cause"]["tools"])
+    # every spec tool name exists in the analytics toolset, so a rename breaks this test
+    available = {f.__name__ for f in TOOLSETS["analytics"]}
+    for spec in SUBAGENT_SPECS:
+        assert set(spec["tool_names"]) <= available
+    # raw tools serve no specialist
+    try:
+        make_subagents(TOOLSETS["raw"])
+        raise AssertionError("the raw toolset should not build sub-agents")
+    except ValueError as exc:
+        assert "compact or analytics" in str(exc)
+
+
 def test_stability_report():
     recs = [{"example_id": e, "question": e, "correct": c, "tool_calls": 3, "latency_s": 2.0, "error": None,
              "total_tokens": t}
