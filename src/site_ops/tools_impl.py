@@ -17,12 +17,16 @@ correlation itself or needs the analytics service as a tool.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import math
 import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 
-from .site_data import BUILDINGS, EQUIPMENT_TYPES, SEVERITY_RANK, SITE_NAME, Alarm, Equipment, build_site
+from .site_data import (
+    BUILDINGS, EQUIPMENT_TYPES, NAMED_ROOMS, OUTDOOR_SPACES, REFERENCE_TIME, SEVERITY_RANK,
+    SITE_NAME, Alarm, Equipment, build_site,
+)
 
 PAGE_SIZE = 100
 MAX_LIMIT = 100
@@ -411,4 +415,292 @@ def alarm_summary(building=None) -> dict:
         "active_by_severity": by_severity,
         "active_by_equipment_type": dict(sorted(by_type.items())),
         "most_severe": [_public(r) for r in active[:5]],
+    }
+
+
+# ---------------------------------------------------------------- mirror toolset
+# Shaped like the vendor building-data platform the customer's agent calls: entity lookups
+# by name, grouped alarms with an opaque alarm id, per-alarm event history, and a derived
+# insights service. Same synthetic site underneath.
+
+_UNITS = {
+    "CHWST": "degC", "CHWRT": "degC", "SAT": "degC", "RAT": "degC", "MAT": "degC",
+    "Temp": "degC", "ZoneTempRef": "degC", "CondPressure": "kPa", "FilterDP": "Pa",
+    "DamperPos": "pct", "DamperCmd": "pct", "OA_Damper": "pct", "CHW_Valve": "pct",
+    "Airflow": "m3/h", "AirflowSP": "m3/h", "Voltage": "V", "Current": "A",
+    "PowerFactor": "ratio", "PF": "ratio", "kW": "kW", "kWh": "kWh", "Battery": "pct",
+    "CompStatus": "state", "Enable": "state", "Alarm": "state", "SF_Status": "state",
+    "CommStatus": "state",
+}
+
+_POINT_BASE = {
+    "degC": (18, 10), "kPa": (900, 400), "Pa": (90, 220), "pct": (25, 70), "m3/h": (350, 900),
+    "V": (228, 6), "A": (12, 40), "ratio": (0.9, 0.08), "kW": (40, 120), "kWh": (150, 400),
+    "state": (1, 1),
+}
+
+
+# What each active alarm does to the readings, so points corroborate GetAlarms: an agent
+# that cross-checks a reported fault against live values must find agreement, never a
+# healthy reading on alarmed equipment. "shift" raises the value but keeps the hourly
+# drift; "set" pins it; "freeze" stops the drift ("*" freezes every point: stale data).
+_ALARM_EFFECTS: dict[str, dict[str, tuple[str, float]]] = {
+    "ZONE_TEMP_HIGH": {"Temp": ("shift", 9.0)},
+    "SUPPLY_AIR_TEMP_HIGH": {"SAT": ("shift", 8.0)},
+    "COND_PRESSURE_HIGH_TRIP": {"CondPressure": ("shift", 650.0), "CompStatus": ("set", 0.0),
+                                "Alarm": ("set", 1.0)},
+    "FILTER_DP_HIGH": {"FilterDP": ("shift", 420.0)},
+    "DAMPER_STUCK": {"DamperPos": ("freeze", 0.0)},
+    "COMM_LOSS": {"CommStatus": ("set", 0.0), "*": ("freeze", 0.0)},
+}
+
+
+def _active_codes(equipment_id: str) -> list[str]:
+    return sorted({a.code for a in build_site().alarms
+                   if a.equipment_id == equipment_id and a.state == "active"})
+
+
+def point_value(equipment_id: str, point: str, hours_ago: float = 0.0) -> float:
+    """Deterministic synthetic reading. Values drift slowly upward toward the reference time,
+    so "is it higher than an hour ago" has one fixed, checkable answer: yes, by about 3%.
+    Equipment with an active alarm reads accordingly (see _ALARM_EFFECTS)."""
+    units = _UNITS.get(point, "state")
+    base, spread = _POINT_BASE[units]
+    h = int(hashlib.sha1(f"{equipment_id}:{point}".encode()).hexdigest()[:8], 16)
+    value = base + (h % 1000) / 1000 * spread
+    effect = None
+    for code in _active_codes(equipment_id):
+        eff = _ALARM_EFFECTS.get(code, {})
+        effect = eff.get(point) or eff.get("*") or effect
+    if effect:
+        kind, amount = effect
+        if kind == "set":
+            return amount
+        if kind == "freeze":
+            return 1.0 if units == "state" else round(value, 2)
+        value += amount
+    if units == "state":
+        return 1.0
+    return round(value * (1 - 0.03 * hours_ago), 2)
+
+
+def unique_alarm_id(equipment_id: str, code: str) -> str:
+    """Opaque stable id for one (equipment, alarm code) series, like a vendor alarm UUID."""
+    return "UA-" + hashlib.sha1(f"{equipment_id}:{code}".encode()).hexdigest()[:8]
+
+
+def _room_name(room: str | None) -> str | None:
+    return NAMED_ROOMS.get(room) if room else None
+
+
+def _norm_text(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _mirror_equipment(e: Equipment) -> dict:
+    site = build_site()
+    upstream, nxt, relation = [], e.monitors or e.served_by, "monitors" if e.monitors else "is_fed_by"
+    while nxt:
+        u = site.equipment[nxt]
+        upstream.append({"id": u.id, "type": u.type, "relation": relation})
+        nxt, relation = u.served_by, "is_fed_by"
+    feeds = sorted(x.id for x in site.equipment.values() if x.served_by == e.id or x.monitors == e.id)
+    return {
+        "id": e.id,
+        "type": e.type,
+        "building": e.building,
+        "floor": e.floor,
+        "room": e.room,
+        "room_name": _room_name(e.room),
+        "is_fed_by": upstream,
+        "feeds": feeds[:15] + ([f"... {len(feeds) - 15} more"] if len(feeds) > 15 else []),
+        "points": _POINTS[e.type],
+    }
+
+
+def bms_get_equipment(query: str) -> dict:
+    """Resolve equipment by exact id or a loose name, with the feed links and point names."""
+    q = str(query or "").strip()
+    if not q:
+        raise ToolInputError("Pass an equipment id such as AHU-B2, or a descriptive name.")
+    site = build_site()
+    if q.upper() in site.equipment:
+        return {"matches": [_mirror_equipment(site.equipment[q.upper()])]}
+    qn = _norm_text(q)
+    scored: list[tuple[float, str]] = []
+    for eid, e in site.equipment.items():
+        keys = [eid, f"{e.type} {e.building}", f"{e.type} building {e.building}",
+                _TYPE_ALIASES_REVERSE.get(e.type, e.type)]
+        if e.room:
+            keys += [e.room, _room_name(e.room) or ""]
+        best = max(difflib.SequenceMatcher(None, qn, _norm_text(k)).ratio() for k in keys if k)
+        if _norm_text(eid) in qn or qn in _norm_text(eid):
+            best = max(best, 0.9)
+        if best >= 0.6:
+            scored.append((best, eid))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    if not scored:
+        raise ToolInputError(f"No equipment matches '{query}'. Try an id such as AHU-B2, "
+                             f"or BMS_GetRooms to find a room's equipment.")
+    return {"matches": [_mirror_equipment(site.equipment[eid]) for _, eid in scored[:8]]}
+
+
+_TYPE_ALIASES_REVERSE = {
+    "chiller": "chiller", "ahu": "air handling unit", "vav": "vav box",
+    "temp_sensor": "temperature sensor", "panel": "electrical panel", "meter": "energy meter",
+}
+
+
+def bms_get_rooms(room=None, name=None, building=None, floor=None) -> dict:
+    """Room registry lookup. Facility topology only: no booking or calendar data exists here."""
+    site = build_site()
+    b, f = norm_building(building), norm_floor(floor)
+    r = norm_room(room) if room else None
+    all_rooms = sorted({e.room for e in site.equipment.values() if e.room})
+    rows = []
+    for rid in all_rooms:
+        rb, rf = rid[0], int(rid.split("-")[1])
+        rname = _room_name(rid)
+        if r and rid != r:
+            continue
+        if name and _norm_text(str(name)) not in _norm_text(rname or ""):
+            continue
+        if (b and rb != b) or (f and rf != f):
+            continue
+        rows.append({
+            "room": rid, "name": rname, "building": rb, "floor": rf,
+            "equipment": sorted(e.id for e in site.equipment.values() if e.room == rid),
+        })
+    return {
+        "total_matches": len(rows),
+        "rooms": rows[:25],
+        "data_scope": "Facility topology only. Room bookings and calendars are not in this system.",
+    }
+
+
+def bms_get_points(equipment_id: str) -> dict:
+    """Current and recent point values for one piece of equipment, with units."""
+    e = _equipment_or_error(equipment_id)
+    return {
+        "equipment_id": e.id,
+        "as_of": _iso(REFERENCE_TIME),
+        "points": [
+            {
+                "name": p,
+                "units": _UNITS.get(p, "state"),
+                "value": point_value(e.id, p, 0),
+                "value_1h_ago": point_value(e.id, p, 1),
+                "value_2h_ago": point_value(e.id, p, 2),
+            }
+            for p in _POINTS[e.type]
+        ],
+    }
+
+
+def bms_get_outdoor_spaces() -> dict:
+    return {"total": len(OUTDOOR_SPACES), "outdoor_spaces": [dict(o) for o in OUTDOOR_SPACES],
+            "note": "Complete register. No equipment is attached to outdoor spaces."}
+
+
+def bms_get_alarms(building=None, equipment_id=None, state="active", severity=None, limit=50) -> dict:
+    """Grouped alarms with the opaque unique_alarm_id that GetEvents takes."""
+    result = search_alarms(building=building, equipment_id=equipment_id, state=state,
+                           severity=severity, limit=limit)
+    by_key = {(r["equipment_id"], r["code"]): r for r in _grouped_alarms()}
+    for row in result["alarms"]:
+        full = by_key[(row["equipment_id"], row["code"])]
+        row["unique_alarm_id"] = unique_alarm_id(row["equipment_id"], row["code"])
+        row["first_seen"] = full["first_seen"]
+        row["total_recorded_events"] = row.pop("occurrences")
+    return result
+
+
+def _parse_when(value, name: str) -> datetime | None:
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise ToolInputError(f"Bad {name} '{value}'. Use ISO 8601, such as 2026-12-01T06:00:00Z.")
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def get_alarm_events(unique_alarm_id_value: str, start=None, end=None, limit=200) -> dict:
+    """Event history for one alarm series, optionally windowed (inclusive bounds)."""
+    site = build_site()
+    uid = str(unique_alarm_id_value or "").strip()
+    series = {unique_alarm_id(a.equipment_id, a.code): (a.equipment_id, a.code) for a in site.alarms}
+    if uid not in series:
+        raise ToolInputError(f"Unknown unique_alarm_id '{unique_alarm_id_value}'. "
+                             f"Get it from GetAlarms first.")
+    eq, code = series[uid]
+    t0, t1 = _parse_when(start, "start"), _parse_when(end, "end")
+    occurrences = sorted(a.occurred_at for a in site.alarms if a.equipment_id == eq and a.code == code)
+    windowed = [t for t in occurrences if (t0 is None or t >= t0) and (t1 is None or t <= t1)]
+    n = _limit(limit)
+    state = next(a.state for a in site.alarms if a.equipment_id == eq and a.code == code)
+    return {
+        "unique_alarm_id": uid,
+        "equipment_id": eq,
+        "code": code,
+        "total_recorded_events": len(occurrences),
+        "events_in_window": len(windowed),
+        "window": {"start": _iso(t0) if t0 else None, "end": _iso(t1) if t1 else None},
+        "events": [{"occurred_at": _iso(t), "state": state} for t in windowed[:n]],
+    }
+
+
+_MAINTENANCE_ACTION = {
+    "COND_PRESSURE_HIGH_TRIP": "Investigate condenser pressure and reset the compressor",
+    "FILTER_DP_HIGH": "Replace the supply filter",
+    "DAMPER_STUCK": "Inspect the damper actuator",
+    "COMM_LOSS": "Restore sensor communication",
+}
+
+
+def get_insights() -> dict:
+    """Derived insights, like the analytics layer of a production facility platform.
+
+    open_insights counts maintenance and comfort insights. Advisory items (operator
+    overrides and other informational events) are listed but not counted as open: they are
+    operational notices, not conditions to fix. That difference between the overview count
+    and the list length is intentional and mirrors how such services report.
+    """
+    active = [r for r in _grouped_alarms() if r["state"] == "active"]
+    insights: list[dict] = []
+    for r in active:
+        if r["severity"] != "info" and r["code"] in _MAINTENANCE_ACTION:
+            insights.append({
+                "category": "maintenance", "equipment_id": r["equipment_id"],
+                "title": f"{r['message']} ({r['equipment_id']})",
+                "recommended_action": _MAINTENANCE_ACTION[r["code"]],
+                "severity": r["severity"], "since": r["first_seen"],
+            })
+    floors = sorted({(r["building"], r["floor"]) for r in active if r["code"] == "ZONE_TEMP_HIGH"})
+    for b, f in floors:
+        rooms = [r for r in active if r["code"] == "ZONE_TEMP_HIGH" and r["building"] == b and r["floor"] == f]
+        insights.append({
+            "category": "comfort", "scope": f"Building {b}, Floor {f}",
+            "title": f"{len(rooms)} zones above the comfort band on Building {b} Floor {f}",
+            "severity": "minor", "since": min(r["first_seen"] for r in rooms),
+        })
+    for r in active:
+        if r["severity"] == "info":
+            insights.append({
+                "category": "advisory", "equipment_id": r["equipment_id"],
+                "title": f"{r['message']} ({r['equipment_id']})",
+                "severity": "info", "since": r["first_seen"],
+            })
+    insights.sort(key=lambda i: ({"maintenance": 0, "comfort": 1, "advisory": 2}[i["category"]],
+                                 i.get("equipment_id") or i.get("scope", "")))
+    by_cat = {c: sum(1 for i in insights if i["category"] == c) for c in ("maintenance", "comfort", "advisory")}
+    open_count = by_cat["maintenance"] + by_cat["comfort"]
+    return {
+        "overview": {
+            "open_insights": open_count,
+            "by_category": by_cat,
+            "counting_rule": "open_insights = maintenance + comfort. Advisory items are "
+                             "informational and listed below without being counted as open.",
+        },
+        "insights": insights,
     }

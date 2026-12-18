@@ -175,7 +175,7 @@ def test_make_subagents_partitions_the_toolset():
         make_subagents(TOOLSETS["raw"])
         raise AssertionError("the raw toolset should not build sub-agents")
     except ValueError as exc:
-        assert "compact or analytics" in str(exc)
+        assert "compact, analytics or mirror" in str(exc)
 
 
 def test_stability_report():
@@ -215,6 +215,199 @@ def payload_sizes() -> dict:
         "compact: search_alarms(building='B')": len(toolsets.search_alarms(building="B")),
         "compact: get_equipment_context('TS-B-3-04')": len(toolsets.get_equipment_context("TS-B-3-04")),
     }
+
+
+
+
+# ---------------------------------------------------------------- mirror toolset and suite
+
+def test_mirror_room_lookup_disambiguates_and_scopes():
+    r = impl.bms_get_rooms(name="Large Conference")
+    assert [x["room"] for x in r["rooms"]] == ["A-1-01", "B-1-01"]
+    assert "bookings and calendars are not" in r["data_scope"].lower()
+    lab = impl.bms_get_rooms(name="Calibration Lab")["rooms"]
+    assert len(lab) == 1 and lab[0]["room"] == "B-2-03" and lab[0]["floor"] == 2
+
+
+def test_mirror_events_windowed_count():
+    alarms = impl.bms_get_alarms(equipment_id="TS-B-3-01")["alarms"]
+    row = next(a for a in alarms if a["code"] == "ZONE_TEMP_HIGH")
+    assert row["total_recorded_events"] == 5
+    ev = impl.get_alarm_events(row["unique_alarm_id"],
+                               start="2026-12-01T06:00:00Z", end="2026-12-01T07:00:00Z")
+    assert ev["events_in_window"] == 3  # inclusive bounds: 06:00, 06:30, 07:00
+    assert ev["total_recorded_events"] == 5
+    bad = json.loads(toolsets.GetEvents("UA-nope"))
+    assert "error" in bad and "GetAlarms" in bad["error"]
+
+
+def test_mirror_insights_counting_rule():
+    ins = impl.get_insights()
+    o = ins["overview"]
+    assert o["open_insights"] == o["by_category"]["maintenance"] + o["by_category"]["comfort"]
+    assert len(ins["insights"]) == o["open_insights"] + o["by_category"]["advisory"]
+    assert o["by_category"]["advisory"] > 0  # the discrepancy the dataset question is about
+
+
+def test_mirror_points_have_units_and_history():
+    p = impl.bms_get_points("TS-C-2-01")
+    temp = next(x for x in p["points"] if x["name"] == "Temp")
+    assert temp["units"] == "degC" and temp["value"] > temp["value_1h_ago"]
+    kw = next(x for x in impl.bms_get_points("MTR-A1")["points"] if x["name"] == "kW")
+    assert kw["units"] == "kW" and kw["value"] > kw["value_1h_ago"]
+
+
+def test_mirror_points_corroborate_active_alarms():
+    # A room with ZONE_TEMP_HIGH reads clearly hotter than a healthy one.
+    hot = impl.point_value("TS-B-3-04", "Temp", 0)
+    ok = impl.point_value("TS-C-2-01", "Temp", 0)
+    assert hot > ok + 5
+    # COMM_LOSS: comm status down, readings stale (no drift).
+    assert impl.point_value("TS-C-1-02", "CommStatus", 0) == 0.0
+    assert impl.point_value("TS-C-1-02", "Temp", 0) == impl.point_value("TS-C-1-02", "Temp", 1)
+    # Tripped chiller: compressor off, condenser pressure elevated.
+    assert impl.point_value("CH-B1", "CompStatus", 0) == 0.0
+    assert impl.point_value("CH-B1", "CondPressure", 0) > 1400
+    # Stuck damper: position frozen while the command keeps moving.
+    assert impl.point_value("VAV-C-3-04", "DamperPos", 0) == impl.point_value("VAV-C-3-04", "DamperPos", 1)
+    assert impl.point_value("VAV-C-3-04", "DamperCmd", 0) != impl.point_value("VAV-C-3-04", "DamperCmd", 1)
+
+
+def test_response_contract_accepts_hyphenated_compounds():
+    from site_ops.evals.evaluators import response_contract
+
+    out = {"answer": "The fault is CH-B1-related: AHU-B2-fed zones overheat."}
+    assert response_contract(out)["score"] == 1
+    out = {"answer": "Check CH-Z9-related equipment."}
+    assert response_contract(out)["score"] == 0
+
+
+def test_mirror_equipment_resolution():
+    exact = impl.bms_get_equipment("AHU-B2")["matches"]
+    assert len(exact) == 1 and exact[0]["id"] == "AHU-B2"
+    assert any(u["id"] == "CH-B1" for u in exact[0]["is_fed_by"])
+    fuzzy = impl.bms_get_equipment("air hanlder 2 of building B")["matches"]
+    assert "AHU-B2" in [m["id"] for m in fuzzy]
+
+
+def test_mirror_subagents_partition():
+    from site_ops.agent import MIRROR_SUBAGENT_SPECS, make_subagents, make_tools, subagent_specs_for
+
+    tools = make_tools("mirror")
+    subs = make_subagents(tools, subagent_specs_for("mirror"))
+    by_name = {s["name"]: sorted(t.name for t in s["tools"]) for s in subs}
+    assert by_name["building-topology"] == ["BMS_GetEquipment", "BMS_GetOutdoorSpaces",
+                                            "BMS_GetPoints", "BMS_GetRooms"]
+    assert by_name["fault-investigation"] == ["GetAlarms", "GetEvents"]
+    assert by_name["maintenance-advisory"] == ["GetInsights"]
+    toolset_names = {t.name for t in tools}
+    for spec in MIRROR_SUBAGENT_SPECS:
+        assert set(spec["tool_names"]) <= toolset_names
+
+
+def test_mirror_dataset_is_consistent():
+    from site_ops.evals.dataset_mirror import build_mirror_examples
+
+    examples = build_mirror_examples()
+    assert len(examples) == 12
+    mirror_names = {fn.__name__ for fn in toolsets.TOOLSETS["mirror"]}
+    subagent_names = {"building-topology", "fault-investigation", "maintenance-advisory"}
+    site = build_site()
+    for e in examples:
+        out = e["outputs"]
+        traj = out["expected_trajectory"]
+        assert traj["forbidden_tools"] == ["write_file", "edit_file"]
+        for call in traj["required_tool_calls"]:
+            assert call["tool_name"] in mirror_names
+        assert set(traj["subagent_sequence"]) <= subagent_names
+        for name, aspect in out["aspects"].items():
+            assert {"full", "partial", "incorrect"} <= set(aspect), (e["inputs"], name)
+        for term in out["must_mention"]:
+            if term.upper() in site.equipment:
+                assert term.upper() in site.equipment
+    # The windowed-events example carries a resolvable unique_alarm_id.
+    windowed = next(e for e in examples if e["metadata"]["category"] == "windowed_events")
+    ua = windowed["outputs"]["expected_trajectory"]["required_tool_calls"][1]["required_arguments"]
+    assert impl.get_alarm_events(ua["unique_alarm_id"])["equipment_id"] == "TS-B-3-01"
+
+
+def test_response_contract_flags_invented_ids():
+    from site_ops.evals.evaluators import response_contract
+
+    good = response_contract({"answer": "AHU-B2 feeds room B-3-04; see also VAV-B-3-04."})
+    assert good["score"] == 1
+    bad = response_contract({"answer": "The fault is on AHU-B7 and CH-D1."})
+    assert bad["score"] == 0 and "AHU-B7" in bad["comment"]
+    assert response_contract({"answer": ""})["score"] == 0
+
+
+def test_trajectory_evaluators():
+    from site_ops.evals.evaluators import (
+        trajectory_forbidden_tools_absent, trajectory_required_arguments_match,
+        trajectory_required_call_order, trajectory_required_tools_called,
+        trajectory_subagent_order,
+    )
+
+    ref = {"expected_trajectory": {
+        "forbidden_tools": ["write_file", "edit_file"],
+        "required_tool_calls": [
+            {"tool_name": "GetAlarms", "required_arguments": {}},
+            {"tool_name": "GetEvents", "required_arguments": {"unique_alarm_id": "UA-1"}},
+        ],
+        "subagent_sequence": ["fault-investigation"],
+    }}
+    good = {
+        "architecture": "subagents",
+        "subagents": ["fault-investigation"],
+        "tool_call_details": [
+            {"name": "task", "args": {"subagent_type": "fault-investigation"}},
+            {"name": "GetAlarms", "args": {"building": "B"}},
+            {"name": "GetEvents", "args": {"unique_alarm_id": "UA-1", "start": "x"}},
+        ],
+    }
+    assert trajectory_forbidden_tools_absent(good, ref)["score"] == 1
+    assert trajectory_required_tools_called(good, ref)["score"] == 1
+    assert trajectory_required_call_order(good, ref)["score"] == 1
+    assert trajectory_required_arguments_match(good, ref)["score"] == 1
+    assert trajectory_subagent_order(good, ref)["score"] == 1
+
+    wrong_order = dict(good, tool_call_details=[
+        {"name": "GetEvents", "args": {"unique_alarm_id": "UA-1"}},
+        {"name": "GetAlarms", "args": {}},
+    ])
+    assert trajectory_required_call_order(wrong_order, ref)["score"] == 0
+    assert trajectory_required_tools_called(wrong_order, ref)["score"] == 1
+
+    wrong_args = dict(good, tool_call_details=[
+        {"name": "GetAlarms", "args": {}},
+        {"name": "GetEvents", "args": {"unique_alarm_id": "UA-2"}},
+    ])
+    assert trajectory_required_arguments_match(wrong_args, ref)["score"] == 0
+
+    forbidden = dict(good, tool_call_details=good["tool_call_details"]
+                     + [{"name": "write_file", "args": {}}])
+    assert trajectory_forbidden_tools_absent(forbidden, ref)["score"] == 0
+
+    wrong_agent = dict(good, subagents=["building-topology"])
+    assert trajectory_subagent_order(wrong_agent, ref)["score"] == 0
+    flat = dict(good, architecture="flat", subagents=[])
+    assert trajectory_subagent_order(flat, ref)["score"] is None
+    assert trajectory_subagent_order(good, {"reference": "x"})["score"] is None
+    # Name-only fallback (no recorded arguments): order still checkable, args are not.
+    legacy = {"tool_calls": ["GetAlarms", "GetEvents"], "architecture": "subagents"}
+    assert trajectory_required_call_order(legacy, ref)["score"] == 1
+    assert trajectory_required_arguments_match(legacy, ref)["score"] is None
+
+
+def test_subagent_sequence_extraction():
+    from site_ops.agent import subagent_sequence
+
+    calls = [
+        {"name": "task", "args": {"subagent_type": "building-topology", "description": "where"}},
+        {"name": "BMS_GetRooms", "args": {"name": "Calibration Lab"}},
+        {"name": "task", "args": {"subagent_type": "fault-investigation"}},
+    ]
+    assert subagent_sequence(calls) == ["building-topology", "fault-investigation"]
 
 
 if __name__ == "__main__":

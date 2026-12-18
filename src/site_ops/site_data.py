@@ -25,6 +25,24 @@ SEVERITY_RANK = {"critical": 0, "major": 1, "minor": 2, "info": 3}
 # Rooms in building B with an active high-temperature alarm, by floor (cascade from CH-B1).
 HOT_ROOMS_B = {1: (2, 5), 2: (3,), 3: (1, 2, 4, 5, 6), 4: (1, 3, 6)}
 
+# Human names for a few rooms, as a real facility system has. "Large Conference" exists in
+# two buildings on purpose: name lookup must disambiguate, like production room registries.
+NAMED_ROOMS = {
+    "A-1-01": "Large Conference",
+    "B-1-01": "Large Conference",
+    "B-2-03": "Calibration Lab",
+    "A-2-05": "Print Room",
+    "C-1-02": "Utility Store",
+}
+
+# Outdoor spaces on the site register (no equipment attached; inventory only).
+OUTDOOR_SPACES = (
+    {"id": "OS-1", "name": "Courtyard", "kind": "courtyard"},
+    {"id": "OS-2", "name": "Roof Terrace A", "kind": "terrace"},
+    {"id": "OS-3", "name": "Loading Yard", "kind": "service"},
+    {"id": "OS-4", "name": "Bicycle Shelter", "kind": "shelter"},
+)
+
 _H = timedelta(hours=1)
 _M = timedelta(minutes=1)
 _D = timedelta(days=1)

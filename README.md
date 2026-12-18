@@ -49,6 +49,7 @@ equipment and facts), not tool-order based.
 | `raw` | `get_alarms(page)`, `get_site_topology()`, `get_equipment_details(id)` | Line-of-business style: paged log with a verbose record per occurrence, full nested topology |
 | `compact` | `search_alarms(...)`, `find_equipment(...)`, `get_equipment_context(id)`, `alarm_summary(...)` | Agent-friendly: alarms grouped per equipment and code, filters, and a graph-style lookup of the upstream chain and its alarms |
 | `analytics` | compact + `analyze_alarms(building)` | Compact plus a stand-in for the alarm-analytics service (topology-aware clustering, probable root cause with onset evidence) a production BMS runs on top of the raw log |
+| `mirror` | `BMS_GetEquipment`, `BMS_GetRooms`, `BMS_GetPoints`, `BMS_GetOutdoorSpaces`, `GetAlarms`, `GetEvents`, `GetInsights` | Vendor-API style, shaped like the building-data platform a production facility agent calls: entity lookups by name, grouped alarms with an opaque `unique_alarm_id`, per-alarm event history, and a derived insights service with an explicit counting rule |
 
 Comparing `raw` and `compact` measures what tool *shape* is worth. Comparing `compact` and
 `analytics` measures what a *missing domain service* is worth: with the tool, root-cause
@@ -104,7 +105,38 @@ pool) and lets you measure what delegation costs an SLM: every hop is a chance t
 and the handback compresses what the specialist saw. Token totals include the sub-agents' model
 calls (collected by a usage callback across threads), so flat vs subagents token numbers are
 comparable; `peak_input_tokens` and the truncation flag remain main-thread only. The `raw` toolset
-has no tools the specialists use, so `subagents` requires `compact` or `analytics`.
+has no tools the specialists use, so `subagents` requires `compact`, `analytics` or `mirror`.
+
+With `--toolset mirror` the specialists change to the three roles such a production agent
+actually runs — `building-topology`, `fault-investigation` and `maintenance-advisory` — each
+with its own prompt and its slice of the vendor-style tools.
+
+## The mirror suite: aspect rubrics and expected trajectories
+
+`site_ops/evals/dataset_mirror.py` is a second dataset (`edge-site-ops-mirror-v1`,
+`create_dataset --suite mirror`) whose examples carry what production agent evals carry,
+beyond keyword tripwires:
+
+- **Aspects with partial credit**: each example names 1–3 scoring aspects, each with
+  `full` / `partial` / `incorrect` rubric text. The aspect judge (`JUDGE_MODEL`) grades every
+  aspect and scores the mean (full 1, partial 0.5, incorrect 0), so one weak aspect does not
+  zero an otherwise correct answer.
+- **Expected trajectories**: forbidden tools (`write_file`, `edit_file`), required tool calls
+  (optionally with required arguments, such as the opaque `unique_alarm_id` that must be carried
+  from `GetAlarms` into `GetEvents`), and the expected specialist sequence. Five deterministic
+  evaluators check them: forbidden-tools-absent, required-tools-called, call-order,
+  arguments-match and subagent-order. A run records every tool call with its arguments across
+  sub-agent threads (a callback, since sub-agent calls never reach the main thread).
+- **A response contract**: the answer must exist, stay bounded, and name only equipment that
+  exists on the site — invented IDs are the SLM failure mode a keyword check cannot see.
+- **Adversarial archetypes**: a windowed-count question whose prompt quotes the misleading
+  all-time total, a count-discrepancy question where two correct numbers count different
+  things, an out-of-scope booking question, a typo-ridden dispatch request, duplicate room
+  names, and a question whose only correct behavior is restraint plus a clarifying question
+  (its expected trajectory is empty).
+
+Trajectory evaluators return no score (not 0) on examples or runs that lack what they need, so
+the same evaluator list runs on every dataset.
 
 ## Run it
 
@@ -179,6 +211,26 @@ Day-to-day operations — starting a stopped instance (including the capacity-re
 `infra/aws/retry_start.sh`), syncing code, Ollama settings for 30B-class models, launching
 runs and the gotchas we hit — are in [infra/aws/RUNBOOK.md](infra/aws/RUNBOOK.md).
 
+### On Modal (serverless GPU, no VM to manage)
+
+With a [Modal](https://modal.com) account, the Ollama server runs as a scale-to-zero GPU app:
+weights persist in a volume, pulls run on CPU containers, and the GPU (default A100-80GB)
+exists only while requests run. See the header of
+[infra/modal/ollama_app.py](infra/modal/ollama_app.py) for the knobs (GPU type, warm
+containers for clean TTFT numbers, proxy auth).
+
+```bash
+modal setup                                          # once: sign in
+modal deploy infra/modal/ollama_app.py               # prints the endpoint URL
+modal run infra/modal/ollama_app.py --models "qwen3:8b,qwen3:32b-q8_0"
+OLLAMA_BASE_URL=https://<workspace>--edge-bench-ollama-serve.modal.run \
+  uv run python -m site_ops.smoke
+```
+
+If the workspace enforces authenticated URLs, create a proxy-auth token in the Modal
+dashboard and put `MODAL_KEY` / `MODAL_SECRET` in `.env`; the Ollama provider profile sends
+them as headers automatically.
+
 ## Experiment plan: one change at a time
 
 ```bash
@@ -190,6 +242,8 @@ $E            --toolset compact --variant slm       # 4. + SLM harness profile
 $E --frontier --toolset compact --variant slm       # 5. does the SLM profile hurt the frontier model?
 $E            --toolset analytics --variant slm     # 6. is a missing domain service (alarm analytics) the root-cause bottleneck?
 $E            --toolset compact --variant slm --architecture subagents   # 7. what does the sub-agent design cost an SLM?
+uv run python -m site_ops.evals.create_dataset --suite mirror   # once
+$E --dataset edge-site-ops-mirror-v1 --toolset mirror --variant slm --architecture subagents  # 8. the mirror suite: rubrics + trajectories
 ```
 
 For the model-size question (same harness, bigger models), `scripts/run_scaling_sweep.sh`

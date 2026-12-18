@@ -114,7 +114,147 @@ def run_error(outputs: dict) -> dict:
     return {"key": "run_error", "score": int(bool(outputs.get("error"))), "comment": outputs.get("error")}
 
 
-EVALUATORS = [correct, required_found, tool_calls, run_error]
+# ------------------------------------------------- response contract and trajectory checks
+# Deterministic counterparts of the checks a production facility-agent eval runs: the answer
+# contract (no invented equipment), and the expected trajectory recorded per example
+# (forbidden tools, required calls with arguments, specialist order). Each returns
+# score None when the example or the run does not carry what it needs, so the same
+# evaluator list works on every dataset.
+
+_EQUIPMENT_ID = re.compile(r"\b(?:CH|AHU|VAV|TS|PNL|MTR)-[A-Z0-9][A-Z0-9-]*\b")
+
+
+def _known_ids() -> tuple[set, set]:
+    from ..site_data import build_site
+    from ..tools_impl import _MODELS
+
+    return set(build_site().equipment), set(_MODELS.values())
+
+
+def _names_known_id(token: str, known: set, models: set) -> bool:
+    """True when the token, or a hyphen-boundary prefix of it, is a real ID.
+    Prose compounds like "CH-B1-related" match the regex but name CH-B1."""
+    parts = token.rstrip("-").split("-")
+    return any("-".join(parts[:i]) in known or "-".join(parts[:i]) in models
+               for i in range(len(parts), 0, -1))
+
+
+def response_contract(outputs: dict) -> dict:
+    """The answer exists, is bounded, and names only equipment that exists on the site.
+    Invented IDs are the SLM failure mode a keyword check cannot see: the answer looks
+    grounded and is not."""
+    answer = (outputs.get("answer") or "").strip()
+    if not answer:
+        return {"key": "response_contract", "score": 0, "comment": "empty answer"}
+    if len(answer) > 8000:
+        return {"key": "response_contract", "score": 0, "comment": f"answer too long ({len(answer)} chars)"}
+    known, models = _known_ids()
+    invented = sorted({
+        t for t in _EQUIPMENT_ID.findall(answer.upper())
+        if not _names_known_id(t, known, models)
+    })
+    if invented:
+        return {"key": "response_contract", "score": 0,
+                "comment": "invented equipment IDs: " + ", ".join(invented[:10])}
+    return {"key": "response_contract", "score": 1}
+
+
+def _trajectory(reference_outputs: dict) -> dict | None:
+    t = reference_outputs.get("expected_trajectory")
+    return t if isinstance(t, dict) else None
+
+
+def _recorded_calls(outputs: dict) -> list[dict]:
+    details = outputs.get("tool_call_details")
+    if isinstance(details, list) and details:
+        return [c for c in details if isinstance(c, dict)]
+    return [{"name": n, "args": None} for n in outputs.get("tool_calls") or []]
+
+
+def _not_assessed(key: str, why: str) -> dict:
+    return {"key": key, "score": None, "comment": f"not assessed: {why}"}
+
+
+def _is_subsequence(needle: list, hay: list) -> bool:
+    it = iter(hay)
+    return all(any(x == y for y in it) for x in needle)
+
+
+def trajectory_forbidden_tools_absent(outputs: dict, reference_outputs: dict) -> dict:
+    t = _trajectory(reference_outputs)
+    if t is None:
+        return _not_assessed("trajectory_forbidden_tools_absent", "no expected_trajectory")
+    forbidden = set(t.get("forbidden_tools") or [])
+    used = sorted({c["name"] for c in _recorded_calls(outputs)} & forbidden)
+    return {"key": "trajectory_forbidden_tools_absent", "score": int(not used),
+            "comment": ("forbidden tools called: " + ", ".join(used)) if used else None}
+
+
+def trajectory_required_tools_called(outputs: dict, reference_outputs: dict) -> dict:
+    t = _trajectory(reference_outputs)
+    if t is None:
+        return _not_assessed("trajectory_required_tools_called", "no expected_trajectory")
+    required = [r.get("tool_name") for r in t.get("required_tool_calls") or []]
+    called = {c["name"] for c in _recorded_calls(outputs)}
+    missing = [r for r in required if r not in called]
+    return {"key": "trajectory_required_tools_called", "score": int(not missing),
+            "comment": ("missing: " + ", ".join(missing)) if missing else None}
+
+
+def trajectory_required_call_order(outputs: dict, reference_outputs: dict) -> dict:
+    t = _trajectory(reference_outputs)
+    if t is None:
+        return _not_assessed("trajectory_required_call_order", "no expected_trajectory")
+    required = [r.get("tool_name") for r in t.get("required_tool_calls") or []]
+    names = [c["name"] for c in _recorded_calls(outputs)]
+    ok = _is_subsequence(required, names)
+    return {"key": "trajectory_required_call_order", "score": int(ok),
+            "comment": None if ok else f"expected order {required}, calls were {names[:20]}"}
+
+
+def trajectory_required_arguments_match(outputs: dict, reference_outputs: dict) -> dict:
+    t = _trajectory(reference_outputs)
+    if t is None:
+        return _not_assessed("trajectory_required_arguments_match", "no expected_trajectory")
+    with_args = [r for r in t.get("required_tool_calls") or [] if r.get("required_arguments")]
+    if not with_args:
+        return {"key": "trajectory_required_arguments_match", "score": 1}
+    calls = _recorded_calls(outputs)
+    if any(c["args"] is None for c in calls):
+        return _not_assessed("trajectory_required_arguments_match", "run recorded no arguments")
+    failures = []
+    for req in with_args:
+        name, wanted = req.get("tool_name"), req["required_arguments"]
+        if not any(c["name"] == name
+                   and all(str(c["args"].get(k)) == str(v) for k, v in wanted.items())
+                   for c in calls):
+            failures.append(f"{name}{wanted}")
+    return {"key": "trajectory_required_arguments_match", "score": int(not failures),
+            "comment": ("no call matched: " + "; ".join(failures)) if failures else None}
+
+
+def trajectory_subagent_order(outputs: dict, reference_outputs: dict) -> dict:
+    t = _trajectory(reference_outputs)
+    if t is None:
+        return _not_assessed("trajectory_subagent_order", "no expected_trajectory")
+    expected = list(t.get("subagent_sequence") or [])
+    if outputs.get("architecture") == "flat" and expected:
+        return _not_assessed("trajectory_subagent_order", "flat architecture")
+    actual = list(outputs.get("subagents") or [])
+    ok = _is_subsequence(expected, actual)
+    return {"key": "trajectory_subagent_order", "score": int(ok),
+            "comment": None if ok else f"expected {expected}, delegated to {actual}"}
+
+
+TRAJECTORY_EVALUATORS = [
+    trajectory_forbidden_tools_absent,
+    trajectory_required_tools_called,
+    trajectory_required_call_order,
+    trajectory_required_arguments_match,
+    trajectory_subagent_order,
+]
+
+EVALUATORS = [correct, required_found, tool_calls, run_error, response_contract, *TRAJECTORY_EVALUATORS]
 
 
 # ---------------------------------------------------------------- stability report

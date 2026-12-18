@@ -109,6 +109,83 @@ def analyze_alarms(building: Optional[str] = None) -> str:
     return _call(impl.analyze_alarms, building)
 
 
+# ---------------------------------------------------------------- mirror toolset
+# Shaped like the vendor building-data platform the customer's production agent calls:
+# entity lookups by name or id, grouped alarms with an opaque alarm id, per-alarm event
+# history, and a derived insights service. Tool names follow that platform's style.
+
+def BMS_GetEquipment(query: str) -> str:
+    """Look up equipment by exact ID (such as AHU-B2) or a descriptive name (such as
+    "air handling unit 2 in building B"). Returns up to 8 matches with location (building,
+    floor, room and room name), is_fed_by (the upstream supply chain), feeds (what it
+    supplies or monitors), and the names of its data points. Use BMS_GetPoints for point
+    values and units.
+    """
+    return _call(impl.bms_get_equipment, query)
+
+
+def BMS_GetRooms(
+    room: Optional[str] = None,
+    name: Optional[str] = None,
+    building: Optional[str] = None,
+    floor: Optional[Union[int, str]] = None,
+) -> str:
+    """Look up rooms by room ID (such as B-2-03), by human name (such as "Calibration Lab"),
+    or by building and floor. The same name can exist in more than one building. Returns each
+    room's building, floor and equipment. This registry holds facility topology only: it has
+    no booking or calendar data.
+    """
+    return _call(impl.bms_get_rooms, room, name, building, floor)
+
+
+def BMS_GetPoints(equipment_id: str) -> str:
+    """Get the data points of one piece of equipment: point names, units, the current value
+    and the values one and two hours ago. Use this for "what is it reading/pulling now"
+    questions and for units.
+    """
+    return _call(impl.bms_get_points, equipment_id)
+
+
+def BMS_GetOutdoorSpaces() -> str:
+    """List the site's outdoor spaces (the complete register). Outdoor spaces have no
+    equipment attached.
+    """
+    return _call(impl.bms_get_outdoor_spaces)
+
+
+def GetAlarms(
+    building: Optional[str] = None,
+    equipment_id: Optional[str] = None,
+    state: str = "active",
+    severity: Optional[str] = None,
+    limit: int = 50,
+) -> str:
+    """Get alarms grouped per equipment and alarm code, most severe first. Each row carries
+    unique_alarm_id (pass it to GetEvents for the event history), first_seen, last_seen and
+    total_recorded_events (all recorded events of that alarm, not a count in any window).
+    state is "active" (default), "cleared" or "any".
+    """
+    return _call(impl.bms_get_alarms, building, equipment_id, state, severity, limit)
+
+
+def GetEvents(unique_alarm_id: str, start: Optional[str] = None, end: Optional[str] = None) -> str:
+    """Get the event history of one alarm by its unique_alarm_id (from GetAlarms). Optional
+    start and end (ISO 8601, inclusive) window the events; events_in_window gives the count.
+    Use this to count how often an alarm fired in a period: total_recorded_events on the
+    alarm is the all-time count, not the windowed one.
+    """
+    return _call(impl.get_alarm_events, unique_alarm_id, start, end)
+
+
+def GetInsights() -> str:
+    """Get the derived insights: maintenance items with recommended actions, comfort issues
+    by floor, and advisory notices. The overview's open_insights counts maintenance and
+    comfort only; advisory items are listed but not counted (the counting_rule field states
+    this). Cite the counting rule when counts are compared.
+    """
+    return _call(impl.get_insights)
+
+
 TOOLSETS = {
     "raw": [get_alarms, get_site_topology, get_equipment_details],
     "compact": [search_alarms, find_equipment, get_equipment_context, alarm_summary],
@@ -116,4 +193,8 @@ TOOLSETS = {
     # "analytics" with "compact" measures what such a service is worth to the model:
     # can an SLM do the root-cause correlation itself, or does it need the tool?
     "analytics": [search_alarms, find_equipment, get_equipment_context, alarm_summary, analyze_alarms],
+    # the customer-shaped tool surface (vendor-API style), for the mirror dataset and the
+    # three-specialist architecture.
+    "mirror": [BMS_GetEquipment, BMS_GetRooms, BMS_GetPoints, BMS_GetOutdoorSpaces,
+               GetAlarms, GetEvents, GetInsights],
 }

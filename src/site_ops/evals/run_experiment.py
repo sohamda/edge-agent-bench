@@ -88,9 +88,10 @@ async def main() -> None:
     data = list(client.list_examples(dataset_name=args.dataset, limit=args.limit)) if args.limit else args.dataset
     evaluators = list(EVALUATORS)
     if s.judge_model:
-        from site_ops.evals.judge import make_judge
+        from site_ops.evals.judge import make_aspect_judge, make_judge
 
         evaluators.append(make_judge(s.judge_model))
+        evaluators.append(make_aspect_judge(s.judge_model))
     short = model.split(":", 1)[-1].replace("/", "-").replace(":", "-")
     arch_tag = "" if args.architecture == "flat" else f"-{args.architecture}"
     prefix = args.prefix or f"{short}-{s.toolset}-{s.variant}{arch_tag}"
@@ -110,7 +111,10 @@ async def main() -> None:
             await _warm_up(model, s.ollama_base_url, s.num_ctx, s.num_predict)
 
         async def target(inputs: dict) -> dict:
-            return await run_question(agent, inputs["question"], s.recursion_limit, s.run_timeout_s)
+            out = await run_question(agent, inputs["question"], s.recursion_limit, s.run_timeout_s)
+            # The subagent-order evaluator must know a flat run cannot delegate.
+            out["architecture"] = args.architecture
+            return out
 
         results = await client.aevaluate(
             target, data=data, evaluators=evaluators, experiment_prefix=prefix,

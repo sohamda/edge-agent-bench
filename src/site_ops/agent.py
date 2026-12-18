@@ -73,6 +73,60 @@ SUBAGENT_SPECS = (
 )
 
 
+MIRROR_ORCHESTRATOR_PROMPT = f"""You are the operations assistant for the building management system of {SITE_NAME}.
+Operators ask about equipment, alarms, rooms and derived insights.
+
+You have no data tools yourself. Delegate each piece of work to a specialist with the task tool:
+- building-topology: where equipment and rooms are, what feeds what, point values and units.
+- fault-investigation: alarms and their event history (what fired, when, how often).
+- maintenance-advisory: the derived insights (maintenance items, comfort issues, advisories).
+
+Rules:
+- Send one clear question per task call. Several task calls are fine.
+- Answer from the specialists' reports only. Use exact IDs from the reports. Never invent IDs.
+- Say whether each alarm you mention is active or cleared. Cleared alarms are history, not current problems.
+- The data covers facility topology, alarms, points and insights only. Say so when a question
+  needs anything else (bookings, work orders), and answer the part the data supports.
+- If the data shows no record of what the operator describes, say that and ask what to look at;
+  do not guess a cause.
+- End with a short, direct answer to the question."""
+
+# The customer's production design: topology, fault investigation and advisory specialists
+# over the vendor-API-shaped (mirror) toolset.
+MIRROR_SUBAGENT_SPECS = (
+    {
+        "name": "building-topology",
+        "description": ("Finds equipment and rooms, what feeds what, and point values with "
+                        "units. Give it one lookup, such as: where is TS-B-3-04 and what "
+                        "feeds it, or what is MTR-A1 reading now."),
+        "system_prompt": f"You are the building-topology specialist for {SITE_NAME}. Resolve "
+                         f"equipment with BMS_GetEquipment and rooms with BMS_GetRooms; read "
+                         f"values and units with BMS_GetPoints. {_GROUNDING}",
+        "tool_names": ("BMS_GetEquipment", "BMS_GetRooms", "BMS_GetPoints", "BMS_GetOutdoorSpaces"),
+    },
+    {
+        "name": "fault-investigation",
+        "description": ("Investigates alarms: what is active or cleared, where, how severe, and "
+                        "the event history of one alarm (how often it fired in a period). Give "
+                        "it one specific question about alarms."),
+        "system_prompt": f"You are the fault-investigation specialist for {SITE_NAME}. Find "
+                         f"alarms with GetAlarms; for counts over a period, pass the alarm's "
+                         f"unique_alarm_id to GetEvents with a start and end, and use "
+                         f"events_in_window, not total_recorded_events. {_GROUNDING}",
+        "tool_names": ("GetAlarms", "GetEvents"),
+    },
+    {
+        "name": "maintenance-advisory",
+        "description": ("Reports the derived insights: open maintenance items with recommended "
+                        "actions, comfort issues, advisories, and how the counts are defined."),
+        "system_prompt": f"You are the maintenance-advisory specialist for {SITE_NAME}. Use "
+                         f"GetInsights; when counts are compared, quote its counting_rule. "
+                         f"{_GROUNDING}",
+        "tool_names": ("GetInsights",),
+    },
+)
+
+
 def make_tools(toolset: str) -> list:
     from langchain_core.tools import tool
 
@@ -81,13 +135,17 @@ def make_tools(toolset: str) -> list:
     return [tool(fn) for fn in TOOLSETS[toolset]]
 
 
-def make_subagents(tools: list) -> list[dict]:
+def subagent_specs_for(toolset: str) -> tuple:
+    return MIRROR_SUBAGENT_SPECS if toolset == "mirror" else SUBAGENT_SPECS
+
+
+def make_subagents(tools: list, specs: tuple = SUBAGENT_SPECS) -> list[dict]:
     """Partition the toolset into the specialists' subsets by tool name. Tools the toolset does
     not have are skipped; a specialist that would end up with no tools is an error, because the
     orchestrator's prompt promises it exists."""
     by_name = {(getattr(t, "name", None) or getattr(t, "__name__", "")): t for t in tools}
     subagents, empty = [], []
-    for spec in SUBAGENT_SPECS:
+    for spec in specs:
         present = [by_name[n] for n in spec["tool_names"] if n in by_name]
         if not present:
             empty.append(spec["name"])
@@ -95,7 +153,7 @@ def make_subagents(tools: list) -> list[dict]:
                           "system_prompt": spec["system_prompt"], "tools": present})
     if empty:
         raise ValueError(f"The toolset has no tools for sub-agent(s) {empty}: "
-                         f"the subagents architecture needs the compact or analytics toolset.")
+                         f"the subagents architecture needs the compact, analytics or mirror toolset.")
     return subagents
 
 
@@ -104,7 +162,8 @@ def build_agent(model: str, toolset: str = "compact", tools: list | None = None,
     """The default backend (StateBackend) keeps the agent's files in graph state, not on the host disk,
     so threads and users don't see each other's files. Call profiles.setup_profiles first.
     architecture "flat" is one agent with every tool; "subagents" mirrors the customer design:
-    an orchestrator with no data tools that delegates to task-specific specialists."""
+    an orchestrator with no data tools that delegates to task-specific specialists. The mirror
+    toolset gets the customer's own three specialist roles."""
     from deepagents import create_deep_agent
 
     tools = tools if tools is not None else make_tools(toolset)
@@ -115,8 +174,8 @@ def build_agent(model: str, toolset: str = "compact", tools: list | None = None,
     return create_deep_agent(
         model=model,
         tools=[],
-        subagents=make_subagents(tools),
-        system_prompt=ORCHESTRATOR_PROMPT,
+        subagents=make_subagents(tools, subagent_specs_for(toolset)),
+        system_prompt=MIRROR_ORCHESTRATOR_PROMPT if toolset == "mirror" else ORCHESTRATOR_PROMPT,
     )
 
 
@@ -167,6 +226,40 @@ def summarize_run(messages: list) -> dict:
     }
 
 
+def make_tool_recorder():
+    """Callback that records every tool call in order, across the main thread and sub-agent
+    threads (callbacks propagate to child runs, which message inspection does not cover).
+    The trajectory evaluators need the call names, their arguments, and which specialists
+    the orchestrator delegated to (task calls carry subagent_type)."""
+    import json as _json
+
+    from langchain_core.callbacks import BaseCallbackHandler
+
+    class ToolCallRecorder(BaseCallbackHandler):
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def on_tool_start(self, serialized, input_str, *, inputs=None, **kwargs) -> None:
+            args = inputs if isinstance(inputs, dict) else None
+            if args is None:
+                try:
+                    parsed = _json.loads(input_str)
+                    args = parsed if isinstance(parsed, dict) else {}
+                except (TypeError, ValueError):
+                    args = {}
+            self.calls.append({"name": (serialized or {}).get("name") or "", "args": args})
+
+    return ToolCallRecorder()
+
+
+def subagent_sequence(calls: list[dict]) -> list[str]:
+    """The specialists delegated to, in order, from the recorded task calls."""
+    return [
+        str(c["args"].get("subagent_type") or c["args"].get("name") or "")
+        for c in calls if c.get("name") == "task"
+    ]
+
+
 async def run_question(agent, question: str, recursion_limit: int = 60, timeout_s: float | None = 600) -> dict:
     """Never raises: SLM failure modes (recursion limit, malformed tool calls, server errors) are
     returned as an error so an experiment scores them as failures instead of stopping.
@@ -185,12 +278,13 @@ async def run_question(agent, question: str, recursion_limit: int = 60, timeout_
     ttft: float | None = None
     state: dict | None = None
     usage_cb = UsageMetadataCallbackHandler()
+    recorder = make_tool_recorder()
 
     async def _run() -> None:
         nonlocal ttft, state
         async for mode, chunk in agent.astream(
             {"messages": [{"role": "user", "content": question}]},
-            config={"recursion_limit": recursion_limit, "callbacks": [usage_cb]},
+            config={"recursion_limit": recursion_limit, "callbacks": [usage_cb, recorder]},
             stream_mode=["messages", "values"],
         ):
             if mode == "messages" and ttft is None:
@@ -213,6 +307,10 @@ async def run_question(agent, question: str, recursion_limit: int = 60, timeout_
         out = {"answer": "", "tool_calls": [], "n_tool_calls": 0, "error": f"{type(exc).__name__}: {exc}"[:500]}
     out["latency_s"] = round(time.perf_counter() - start, 2)
     out["ttft_s"] = ttft
+    # All threads, in order, with arguments: what the trajectory evaluators check. The task
+    # tool's own calls are included; the names list keeps main-thread continuity.
+    out["tool_call_details"] = recorder.calls
+    out["subagents"] = subagent_sequence(recorder.calls)
     all_calls = sum(
         u.get("total_tokens") or (u.get("input_tokens", 0) + u.get("output_tokens", 0))
         for u in usage_cb.usage_metadata.values()
