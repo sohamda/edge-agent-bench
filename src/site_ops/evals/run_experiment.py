@@ -70,7 +70,13 @@ async def _warm_up(model: str, base_url: str, num_ctx: int, num_predict: int) ->
     """Load the model into GPU memory with the same num_ctx, so the first example isn't slow."""
     from langchain.chat_models import init_chat_model
 
-    llm = init_chat_model(model, base_url=base_url, num_ctx=num_ctx, num_predict=num_predict)
+    from site_ops.profiles import ollama_client_headers
+
+    kwargs: dict = {"base_url": base_url, "num_ctx": num_ctx, "num_predict": num_predict}
+    headers = ollama_client_headers()
+    if headers:
+        kwargs["client_kwargs"] = {"headers": headers}
+    llm = init_chat_model(model, **kwargs)
     await llm.ainvoke("Reply with OK.")
 
 

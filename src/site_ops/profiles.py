@@ -47,8 +47,16 @@ def register_ollama_provider(
     }
     if temperature is not None:
         kwargs["temperature"] = temperature
-    # Remote Ollama endpoints (e.g. Modal with proxy auth) may need extra HTTP headers:
-    # either OLLAMA_CLIENT_HEADERS as a JSON object, or MODAL_KEY/MODAL_SECRET directly.
+    headers = ollama_client_headers()
+    if headers:
+        kwargs["client_kwargs"] = {"headers": headers}
+    register_provider_profile("ollama", ProviderProfile(init_kwargs=kwargs))
+
+
+def ollama_client_headers() -> dict:
+    """Extra HTTP headers a remote Ollama endpoint needs (e.g. Modal proxy auth):
+    either OLLAMA_CLIENT_HEADERS as a JSON object, or MODAL_KEY/MODAL_SECRET directly.
+    Every client that talks to the endpoint must send them, warm-up calls included."""
     headers: dict = {}
     headers_json = os.environ.get("OLLAMA_CLIENT_HEADERS")
     if headers_json:
@@ -56,9 +64,7 @@ def register_ollama_provider(
     if os.environ.get("MODAL_KEY") and os.environ.get("MODAL_SECRET"):
         headers.setdefault("Modal-Key", os.environ["MODAL_KEY"])
         headers.setdefault("Modal-Secret", os.environ["MODAL_SECRET"])
-    if headers:
-        kwargs["client_kwargs"] = {"headers": headers}
-    register_provider_profile("ollama", ProviderProfile(init_kwargs=kwargs))
+    return headers
 
 
 def apply_variant(variant: str, model: str) -> None:
