@@ -10,6 +10,9 @@ Profiles are process-global. Run one variant per process (run_experiment does).
 
 from __future__ import annotations
 
+import json
+import os
+
 VARIANTS = ("default", "slm")
 
 SLM_SUFFIX = """\
@@ -44,6 +47,17 @@ def register_ollama_provider(
     }
     if temperature is not None:
         kwargs["temperature"] = temperature
+    # Remote Ollama endpoints (e.g. Modal with proxy auth) may need extra HTTP headers:
+    # either OLLAMA_CLIENT_HEADERS as a JSON object, or MODAL_KEY/MODAL_SECRET directly.
+    headers: dict = {}
+    headers_json = os.environ.get("OLLAMA_CLIENT_HEADERS")
+    if headers_json:
+        headers.update(json.loads(headers_json))
+    if os.environ.get("MODAL_KEY") and os.environ.get("MODAL_SECRET"):
+        headers.setdefault("Modal-Key", os.environ["MODAL_KEY"])
+        headers.setdefault("Modal-Secret", os.environ["MODAL_SECRET"])
+    if headers:
+        kwargs["client_kwargs"] = {"headers": headers}
     register_provider_profile("ollama", ProviderProfile(init_kwargs=kwargs))
 
 
