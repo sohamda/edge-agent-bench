@@ -18,10 +18,17 @@ class Grade(TypedDict):
     reason: str
 
 
+def _grader_kwargs(model: str) -> dict:
+    # Greedy decoding keeps grading repeatable on local judges, but current
+    # frontier models (Anthropic, OpenAI reasoning tiers) reject a pinned
+    # temperature outright; for those, leave the model's default.
+    return {"temperature": 0} if model.startswith("ollama:") else {}
+
+
 def make_judge(model: str):
     from langchain.chat_models import init_chat_model
 
-    grader = init_chat_model(model, temperature=0).with_structured_output(Grade)
+    grader = init_chat_model(model, **_grader_kwargs(model)).with_structured_output(Grade)
 
     async def llm_judge(inputs: dict, outputs: dict, reference_outputs: dict) -> dict:
         prompt = (
@@ -70,7 +77,7 @@ class AspectGrades(TypedDict):
 def make_aspect_judge(model: str):
     from langchain.chat_models import init_chat_model
 
-    grader = init_chat_model(model, temperature=0).with_structured_output(AspectGrades)
+    grader = init_chat_model(model, **_grader_kwargs(model)).with_structured_output(AspectGrades)
 
     async def aspect_judge(inputs: dict, outputs: dict, reference_outputs: dict) -> dict:
         aspects = reference_outputs.get("aspects")
